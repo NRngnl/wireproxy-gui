@@ -7,12 +7,12 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/charmbracelet/bubbles/key"
-	"github.com/charmbracelet/bubbles/viewport"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/huh"
+	"charm.land/bubbles/v2/key"
+	"charm.land/bubbles/v2/viewport"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/huh/v2"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
 
 	"github.com/NRngnl/wireproxy-gui/internal/application"
 	"github.com/NRngnl/wireproxy-gui/internal/profile"
@@ -57,7 +57,8 @@ type model struct {
 	list list
 
 	// logView renders the currently selected profile's log tail.
-	logView viewport.Model
+	logView   viewport.Model
+	altScreen bool
 
 	// logTails tracks, per profile ID, whether the log viewport should
 	// auto-follow new log lines (true) or stay put because the user has
@@ -172,7 +173,7 @@ func newModel(core Application, loadErr error) *model {
 	m := &model{
 		core:     core,
 		loadErr:  loadErr,
-		logView:  viewport.New(80, 20),
+		logView:  viewport.New(viewport.WithWidth(80), viewport.WithHeight(20)),
 		logTails: map[string]bool{},
 		svc:      svcinstall.New(),
 	}
@@ -324,7 +325,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		if m.mode != modeList {
 			return m.updateActiveMode(msg)
 		}
@@ -432,7 +433,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // updateActiveMode routes a key message to whichever modal/form surface is
 // currently active (m.mode != modeList), instead of the profile list's own
 // navigation/action keys.
-func (m *model) updateActiveMode(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *model) updateActiveMode(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch m.mode {
 	case modeForm:
 		return m.updateForm(msg)
@@ -485,7 +486,7 @@ func (m *model) openServicePanel() (tea.Model, tea.Cmd) {
 // updateService forwards a key message to the active service panel,
 // dispatching Install/Uninstall as tea.Cmds when the user confirms an
 // action, per ServicePanel.HandleKey's contract.
-func (m *model) updateService(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *model) updateService(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	install, uninstall, forceInstall, closePanel := m.serviceModel.HandleKey(msg)
 
 	if closePanel {
@@ -546,7 +547,7 @@ func (m *model) openEditForm() (tea.Model, tea.Cmd) {
 // updateForm forwards a key message to the active add/edit form and
 // handles submission/cancellation once the underlying huh.Form settles
 // into a terminal state.
-func (m *model) updateForm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *model) updateForm(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if key.Matches(msg, keys.Escape) {
 		m.closeModal()
 		return m, nil
@@ -606,7 +607,7 @@ func (m *model) openDeleteConfirm() (tea.Model, tea.Cmd) {
 
 // updateConfirm forwards a key message to the active confirmation prompt
 // and, once resolved, performs (or cancels) the guarded action.
-func (m *model) updateConfirm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *model) updateConfirm(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	resolved, confirmed := m.confirm.HandleKey(msg)
 	if !resolved {
 		return m, nil
@@ -664,7 +665,7 @@ func (m *model) openExitNodePicker() (tea.Model, tea.Cmd) {
 
 // updateExitNode forwards a key message to the active exit-node picker,
 // handling list navigation and selection.
-func (m *model) updateExitNode(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *model) updateExitNode(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if key.Matches(msg, keys.Escape) {
 		m.closeModal()
 		return m, nil
@@ -674,7 +675,7 @@ func (m *model) updateExitNode(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	if msg.Type == tea.KeyEnter {
+	if msg.Code == tea.KeyEnter {
 		selected, ok := m.exitNode.Selected()
 		if !ok {
 			m.closeModal()
@@ -759,13 +760,13 @@ func (m *model) openExportPrompt() (tea.Model, tea.Cmd) {
 
 // updateImportExport forwards a key message to the active path-prompt
 // modal and, on Enter, performs the import or export.
-func (m *model) updateImportExport(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *model) updateImportExport(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if key.Matches(msg, keys.Escape) {
 		m.closeModal()
 		return m, nil
 	}
 
-	if msg.Type == tea.KeyEnter {
+	if msg.Code == tea.KeyEnter {
 		path := strings.TrimSpace(m.pathPrompt.Submit())
 		kind := m.importExport
 		m.closeModal()
@@ -814,7 +815,7 @@ func (m *model) updateImportExport(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // updateHelp handles the key that closes the full-help overlay: '?' toggles
 // it off again, and esc also closes it. Any other key is ignored while the
 // overlay is open.
-func (m *model) updateHelp(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *model) updateHelp(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if key.Matches(msg, keys.Help) || key.Matches(msg, keys.Escape) {
 		m.mode = modeList
 		return m, nil
@@ -903,12 +904,18 @@ func (m *model) applyLayout() {
 	const logWidthFraction = 0.4
 	logWidth := max(int(float64(m.width)*logWidthFraction), 20)
 	logHeight := max(m.height-8, 3)
-	m.logView.Width = logWidth
-	m.logView.Height = logHeight
+	m.logView.SetWidth(logWidth)
+	m.logView.SetHeight(logHeight)
 }
 
 // View implements tea.Model.
-func (m *model) View() string {
+func (m *model) View() tea.View {
+	v := tea.NewView(m.render())
+	v.AltScreen = m.altScreen
+	return v
+}
+
+func (m *model) render() string {
 	if m.quitting {
 		return ""
 	}

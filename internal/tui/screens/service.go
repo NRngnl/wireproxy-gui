@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 
 	"github.com/NRngnl/wireproxy-gui/internal/svcinstall"
 )
@@ -156,7 +156,7 @@ func statusDetail(s svcinstall.Status) string {
 // uninstall/forceInstall are mutually exclusive with each other and with
 // close; when none are true and close is false, the key was consumed
 // without producing an action (e.g. while Loading or Busy).
-func (p *ServicePanel) HandleKey(msg tea.KeyMsg) (install, uninstall, forceInstall, closePanel bool) {
+func (p *ServicePanel) HandleKey(msg tea.KeyPressMsg) (install, uninstall, forceInstall, closePanel bool) {
 	if !p.Supported {
 		return false, false, false, true
 	}

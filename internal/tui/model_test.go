@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/huh"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/huh/v2"
 
 	"github.com/NRngnl/wireproxy-gui/internal/application"
 	"github.com/NRngnl/wireproxy-gui/internal/connection"
@@ -222,25 +222,25 @@ func TestUpdateMovesSelectionOnArrowKeys(t *testing.T) {
 		t.Fatalf("initial selection = %d, want 0", m.list.selected)
 	}
 
-	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	updated, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
 	m = updated.(*model)
 	if m.list.selected != 1 {
 		t.Fatalf("after down, selection = %d, want 1", m.list.selected)
 	}
 
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")})
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'j', Text: "j"})
 	m = updated.(*model)
 	if m.list.selected != 2 {
 		t.Fatalf("after j, selection = %d, want 2", m.list.selected)
 	}
 
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	updated, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyUp})
 	m = updated.(*model)
 	if m.list.selected != 1 {
 		t.Fatalf("after up, selection = %d, want 1", m.list.selected)
 	}
 
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("k")})
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'k', Text: "k"})
 	m = updated.(*model)
 	if m.list.selected != 0 {
 		t.Fatalf("after k, selection = %d, want 0", m.list.selected)
@@ -270,14 +270,14 @@ func TestUpdateHandlesChangeMessageWithoutPanic(t *testing.T) {
 	if m.list.items[0].status != application.StatusRunning {
 		t.Fatalf("status not refreshed after change message")
 	}
-	_ = m.View()
+	_ = m.render()
 }
 
 func TestViewRendersEmptyStateWhenNoProfiles(t *testing.T) {
 	app := newFakeApplication()
 	m := newModel(app, nil)
 
-	view := m.View()
+	view := m.render()
 	if view == "" {
 		t.Fatalf("expected non-empty empty-state view")
 	}
@@ -290,7 +290,7 @@ func TestViewRendersLoadErrorBanner(t *testing.T) {
 	app := newFakeApplication()
 	m := newModel(app, errBoom)
 
-	view := m.View()
+	view := m.render()
 	if !contains(view, "Failed to load profiles") {
 		t.Fatalf("expected load error banner, got: %q", view)
 	}
@@ -303,7 +303,7 @@ func TestUpdateQuitsOnQKey(t *testing.T) {
 	app := newFakeApplication(newTestProfile("alpha", 1080))
 	m := newModel(app, nil)
 
-	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("q")})
+	_, cmd := m.Update(tea.KeyPressMsg{Code: 'q', Text: "q"})
 	if cmd == nil {
 		t.Fatalf("expected tea.Quit command on 'q', got nil")
 	}
@@ -332,7 +332,7 @@ func TestSelectingProfileRepopulatesLogViewport(t *testing.T) {
 		t.Fatalf("expected initial log viewport to contain alpha-line, got: %q", m.logView.View())
 	}
 
-	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	updated, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
 	m = updated.(*model)
 	if m.list.selectedID != betaID {
 		t.Fatalf("expected selection to move to beta, got %q", m.list.selectedID)
@@ -375,7 +375,7 @@ func TestConnectKeyCallsConnectWithSelectedProfile(t *testing.T) {
 	id := app.profiles[0].ID
 	m := newModel(app, nil)
 
-	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("c")})
+	_, _ = m.Update(tea.KeyPressMsg{Code: 'c', Text: "c"})
 
 	if len(app.connectCalls) != 1 || app.connectCalls[0] != id {
 		t.Fatalf("expected Connect(%q) to be called once, got calls: %v", id, app.connectCalls)
@@ -388,7 +388,7 @@ func TestConnectKeyNoOpWhenRuntimeLocked(t *testing.T) {
 	app.locked[id] = true
 	m := newModel(app, nil)
 
-	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("c")})
+	updated, _ := m.Update(tea.KeyPressMsg{Code: 'c', Text: "c"})
 	m = updated.(*model)
 
 	if len(app.connectCalls) != 0 {
@@ -397,8 +397,8 @@ func TestConnectKeyNoOpWhenRuntimeLocked(t *testing.T) {
 	if m.toast == "" {
 		t.Fatalf("expected a toast message to be set when runtime locked")
 	}
-	if !contains(m.View(), m.toast) {
-		t.Fatalf("expected View() to render the toast message, got: %q", m.View())
+	if !contains(m.render(), m.toast) {
+		t.Fatalf("expected View() to render the toast message, got: %q", m.render())
 	}
 }
 
@@ -407,13 +407,13 @@ func TestConnectErrorPopulatesVisibleErrorState(t *testing.T) {
 	app.connectErr = errBoom
 	m := newModel(app, nil)
 
-	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("c")})
+	updated, _ := m.Update(tea.KeyPressMsg{Code: 'c', Text: "c"})
 	m = updated.(*model)
 
 	if m.lastActionErr == nil {
 		t.Fatalf("expected lastActionErr to be set after Connect failure")
 	}
-	view := m.View()
+	view := m.render()
 	if !contains(view, "boom") {
 		t.Fatalf("expected View() to render the connect error, got: %q", view)
 	}
@@ -423,7 +423,7 @@ func TestAddKeyOpensFormAndSubmitCallsSave(t *testing.T) {
 	app := newFakeApplication()
 	m := newModel(app, nil)
 
-	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a")})
+	updated, _ := m.Update(tea.KeyPressMsg{Code: 'a', Text: "a"})
 	m = updated.(*model)
 
 	if m.mode != modeForm {
@@ -440,7 +440,7 @@ func TestAddKeyOpensFormAndSubmitCallsSave(t *testing.T) {
 	// the user fills in required fields and submits.
 	m.form.Form().State = huh.StateCompleted
 
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	updated, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = updated.(*model)
 
 	if m.mode != modeList {
@@ -456,11 +456,11 @@ func TestAddFormSaveErrorSurfacesAsLastActionErr(t *testing.T) {
 	app.saveErr = errSaveFailed
 	m := newModel(app, nil)
 
-	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a")})
+	updated, _ := m.Update(tea.KeyPressMsg{Code: 'a', Text: "a"})
 	m = updated.(*model)
 	m.form.Form().State = huh.StateCompleted
 
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	updated, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = updated.(*model)
 
 	if m.lastActionErr == nil {
@@ -475,13 +475,13 @@ func TestEscapeCancelsOpenForm(t *testing.T) {
 	app := newFakeApplication()
 	m := newModel(app, nil)
 
-	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a")})
+	updated, _ := m.Update(tea.KeyPressMsg{Code: 'a', Text: "a"})
 	m = updated.(*model)
 	if m.mode != modeForm {
 		t.Fatalf("expected mode=modeForm after 'a'")
 	}
 
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	updated, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
 	m = updated.(*model)
 
 	if m.mode != modeList {
@@ -497,14 +497,14 @@ func TestDeleteKeyThenYCallsDelete(t *testing.T) {
 	id := app.profiles[0].ID
 	m := newModel(app, nil)
 
-	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("x")})
+	updated, _ := m.Update(tea.KeyPressMsg{Code: 'x', Text: "x"})
 	m = updated.(*model)
 
 	if m.mode != modeConfirm {
 		t.Fatalf("expected mode=modeConfirm after 'x', got %v", m.mode)
 	}
 
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
 	m = updated.(*model)
 
 	if m.mode != modeList {
@@ -519,10 +519,10 @@ func TestDeleteKeyThenOtherKeyCancels(t *testing.T) {
 	app := newFakeApplication(newTestProfile("alpha", 1080))
 	m := newModel(app, nil)
 
-	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("x")})
+	updated, _ := m.Update(tea.KeyPressMsg{Code: 'x', Text: "x"})
 	m = updated.(*model)
 
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("n")})
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'n', Text: "n"})
 	m = updated.(*model)
 
 	if m.mode != modeList {
@@ -538,7 +538,7 @@ func TestServiceKeyOpensPanelUnsupported(t *testing.T) {
 	m := newModel(app, nil)
 	m.svc = &fakeInstaller{supported: false}
 
-	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("S")})
+	updated, _ := m.Update(tea.KeyPressMsg{Code: 'S', Text: "S"})
 	m = updated.(*model)
 
 	if m.mode != modeService {
@@ -547,13 +547,13 @@ func TestServiceKeyOpensPanelUnsupported(t *testing.T) {
 	if m.serviceModel == nil || m.serviceModel.Supported {
 		t.Fatalf("expected an unsupported service panel")
 	}
-	view := m.View()
+	view := m.render()
 	if !contains(view, "not yet supported") {
 		t.Fatalf("expected unsupported message in view, got: %q", view)
 	}
 
 	// Any key closes an unsupported panel.
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	updated, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
 	m = updated.(*model)
 	if m.mode != modeList {
 		t.Fatalf("expected esc to close the panel, got mode=%v", m.mode)
@@ -566,7 +566,7 @@ func TestServiceKeyLoadsStatusAndInstalls(t *testing.T) {
 	fake := &fakeInstaller{supported: true, status: svcinstall.Status{Installed: false}}
 	m.svc = fake
 
-	updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("S")})
+	updated, cmd := m.Update(tea.KeyPressMsg{Code: 'S', Text: "S"})
 	m = updated.(*model)
 	if m.mode != modeService {
 		t.Fatalf("expected mode=modeService, got %v", m.mode)
@@ -584,7 +584,7 @@ func TestServiceKeyLoadsStatusAndInstalls(t *testing.T) {
 	}
 
 	// Confirm install.
-	updated, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+	updated, cmd = m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
 	m = updated.(*model)
 	if !m.serviceModel.Busy {
 		t.Fatalf("expected Busy=true while Install is in flight")
@@ -621,13 +621,13 @@ func TestServiceKeyLockHeldOffersForceRetry(t *testing.T) {
 	}
 	m.svc = fake
 
-	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("S")})
+	_, cmd := m.Update(tea.KeyPressMsg{Code: 'S', Text: "S"})
 	updated, _ := m.Update(cmd())
 	m = updated.(*model)
 
 	// First 'y': attempts a non-forced install, which fails with
 	// ErrLockHeld.
-	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+	_, cmd = m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
 	updated, _ = m.Update(cmd())
 	m = updated.(*model)
 	if !m.serviceModel.LockErr {
@@ -639,7 +639,7 @@ func TestServiceKeyLockHeldOffersForceRetry(t *testing.T) {
 
 	// Second 'y': forces the retry.
 	fake.installErr = nil
-	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+	_, cmd = m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
 	if cmd == nil {
 		t.Fatalf("expected a forced install tea.Cmd")
 	}
@@ -660,16 +660,16 @@ func TestServiceKeyUninstallsWhenInstalled(t *testing.T) {
 	fake := &fakeInstaller{supported: true, status: svcinstall.Status{Installed: true, Enabled: true, Running: true}}
 	m.svc = fake
 
-	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("S")})
+	_, cmd := m.Update(tea.KeyPressMsg{Code: 'S', Text: "S"})
 	updated, _ := m.Update(cmd())
 	m = updated.(*model)
 
-	view := m.View()
+	view := m.render()
 	if !contains(view, "Disable") {
 		t.Fatalf("expected the panel to offer to disable an installed service, got: %q", view)
 	}
 
-	updated, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+	updated, cmd = m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
 	m = updated.(*model)
 	if cmd == nil {
 		t.Fatalf("expected an uninstall tea.Cmd")
@@ -694,11 +694,11 @@ func TestServiceKeyDeclineDoesNotCallInstall(t *testing.T) {
 	fake := &fakeInstaller{supported: true, status: svcinstall.Status{Installed: false}}
 	m.svc = fake
 
-	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("S")})
+	_, cmd := m.Update(tea.KeyPressMsg{Code: 'S', Text: "S"})
 	updated, _ := m.Update(cmd())
 	m = updated.(*model)
 
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("n")})
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'n', Text: "n"})
 	m = updated.(*model)
 
 	if len(fake.installCalls) != 0 {
@@ -716,20 +716,20 @@ func TestServiceStalePanelResultIsDiscardedAfterReopen(t *testing.T) {
 	m.svc = fake
 
 	// First open: dispatch Status, but do not deliver its result yet.
-	_, firstCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("S")})
+	_, firstCmd := m.Update(tea.KeyPressMsg{Code: 'S', Text: "S"})
 	if firstCmd == nil {
 		t.Fatalf("expected a status-loading tea.Cmd on first open")
 	}
 
 	// Close, then reopen: this bumps serviceGen and creates a fresh panel.
-	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	updated, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
 	m = updated.(*model)
 	if m.mode != modeList {
 		t.Fatalf("expected esc to close the panel, got mode=%v", m.mode)
 	}
 
 	fake.status = svcinstall.Status{Installed: true, Enabled: true, Running: true}
-	_, secondCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("S")})
+	_, secondCmd := m.Update(tea.KeyPressMsg{Code: 'S', Text: "S"})
 	if secondCmd == nil {
 		t.Fatalf("expected a status-loading tea.Cmd on second open")
 	}
@@ -760,18 +760,18 @@ func TestHelpKeyShowsAndTogglesOffHelp(t *testing.T) {
 	app := newFakeApplication(newTestProfile("alpha", 1080))
 	m := newModel(app, nil)
 
-	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("?")})
+	updated, _ := m.Update(tea.KeyPressMsg{Code: '?', Text: "?"})
 	m = updated.(*model)
 
 	if m.mode != modeHelp {
 		t.Fatalf("expected mode=modeHelp after '?', got %v", m.mode)
 	}
-	view := m.View()
+	view := m.render()
 	if !contains(view, "quit") {
 		t.Fatalf("expected help view to render keybinding help, got: %q", view)
 	}
 
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("?")})
+	updated, _ = m.Update(tea.KeyPressMsg{Code: '?', Text: "?"})
 	m = updated.(*model)
 
 	if m.mode != modeList {
@@ -783,10 +783,10 @@ func TestHelpKeyClosesOnEscape(t *testing.T) {
 	app := newFakeApplication(newTestProfile("alpha", 1080))
 	m := newModel(app, nil)
 
-	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("?")})
+	updated, _ := m.Update(tea.KeyPressMsg{Code: '?', Text: "?"})
 	m = updated.(*model)
 
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	updated, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
 	m = updated.(*model)
 
 	if m.mode != modeList {
@@ -798,7 +798,7 @@ func TestNewKeyNoOpOnWireGuardProfile(t *testing.T) {
 	app := newFakeApplication(newTestProfile("alpha", 1080))
 	m := newModel(app, nil)
 
-	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("n")})
+	updated, _ := m.Update(tea.KeyPressMsg{Code: 'n', Text: "n"})
 	m = updated.(*model)
 
 	if m.mode != modeList {
@@ -814,7 +814,7 @@ func TestLoginKeyCallsLoginDirectly(t *testing.T) {
 	app := newFakeApplication(tsProfile)
 	m := newModel(app, nil)
 
-	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("L")})
+	updated, _ := m.Update(tea.KeyPressMsg{Code: 'L', Text: "L"})
 	m = updated.(*model)
 
 	if len(app.loginCalls) != 1 || app.loginCalls[0] != tsProfile.ID {
@@ -833,12 +833,12 @@ func TestForwardsKeyOpensAndEscClosesLocalForwards(t *testing.T) {
 	item.LocalForwards = []profile.LocalForward{{Protocol: profile.PortForwardTCP, ListenAddr: "127.0.0.1:2222", TargetAddr: "pc:22"}}
 	m := newModel(newFakeApplication(item), nil)
 
-	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("f")})
+	updated, _ := m.Update(tea.KeyPressMsg{Code: 'f', Text: "f"})
 	m = updated.(*model)
-	if m.mode != modeForwards || !contains(m.View(), "127.0.0.1:2222") || !contains(m.View(), "saved, not connected") {
-		t.Fatalf("mode=%v view=%q", m.mode, m.View())
+	if m.mode != modeForwards || !contains(m.render(), "127.0.0.1:2222") || !contains(m.render(), "saved, not connected") {
+		t.Fatalf("mode=%v view=%q", m.mode, m.render())
 	}
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	updated, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
 	if updated.(*model).mode != modeList {
 		t.Fatal("esc did not return to the list")
 	}
@@ -856,13 +856,13 @@ func TestForwardFormAdvancesFieldsAndSubmits(t *testing.T) {
 			queue = append(queue[1:], drain(cmd)...)
 		}
 	}
-	send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("f")})
-	send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a")})
-	send(tea.KeyMsg{Type: tea.KeyEnter})
-	send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("2222")})
-	send(tea.KeyMsg{Type: tea.KeyEnter})
-	send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("pc:22")})
-	send(tea.KeyMsg{Type: tea.KeyEnter})
+	send(tea.KeyPressMsg{Code: 'f', Text: "f"})
+	send(tea.KeyPressMsg{Code: 'a', Text: "a"})
+	send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	send(tea.PasteMsg{Content: "2222"})
+	send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	send(tea.PasteMsg{Content: "pc:22"})
+	send(tea.KeyPressMsg{Code: tea.KeyEnter})
 	if app.addedForward == nil || app.addedForward.TargetAddr != "pc:22" {
 		t.Fatalf("form did not submit: %+v", app.addedForward)
 	}

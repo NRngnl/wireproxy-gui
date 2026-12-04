@@ -6,8 +6,6 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/charmbracelet/lipgloss"
-	"github.com/muesli/termenv"
 	"golang.org/x/term"
 
 	"github.com/NRngnl/wireproxy-gui/internal/application"
@@ -51,10 +49,6 @@ func run(args []string) int {
 		return exitOK
 	}
 
-	if *noColorFlag {
-		lipgloss.SetColorProfile(termenv.Ascii)
-	}
-
 	storePath := *storeFlag
 	if storePath == "" {
 		defaultPath, err := profilejson.DefaultStorePath()
@@ -87,7 +81,7 @@ func run(args []string) int {
 		return exitUsage
 	}
 
-	err = tui.Run(core, loadErr)
+	err = tui.Run(core, loadErr, *noColorFlag)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "wireproxy-tui:", err)
 		return exitError

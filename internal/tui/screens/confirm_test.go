@@ -3,7 +3,7 @@ package screens
 import (
 	"testing"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 )
 
 func TestConfirmHandleKeyConfirms(t *testing.T) {
@@ -12,7 +12,7 @@ func TestConfirmHandleKeyConfirms(t *testing.T) {
 		t.Fatalf("expected unresolved confirm before any key")
 	}
 
-	resolved, confirmed := c.HandleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+	resolved, confirmed := c.HandleKey(tea.KeyPressMsg{Code: 'y', Text: "y"})
 	if !resolved || !confirmed {
 		t.Fatalf("HandleKey('y') = (%v, %v), want (true, true)", resolved, confirmed)
 	}
@@ -22,11 +22,11 @@ func TestConfirmHandleKeyConfirms(t *testing.T) {
 }
 
 func TestConfirmHandleKeyCancelsOnAnyOtherKey(t *testing.T) {
-	for _, key := range []tea.KeyMsg{
-		{Type: tea.KeyEsc},
-		{Type: tea.KeyRunes, Runes: []rune("n")},
-		{Type: tea.KeyRunes, Runes: []rune("x")},
-		{Type: tea.KeyEnter},
+	for _, key := range []tea.KeyPressMsg{
+		{Code: tea.KeyEsc},
+		{Code: 'n', Text: "n"},
+		{Code: 'x', Text: "x"},
+		{Code: tea.KeyEnter},
 	} {
 		c := NewConfirm("Logout?")
 		resolved, confirmed := c.HandleKey(key)

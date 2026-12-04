@@ -3,7 +3,7 @@ package tui
 import (
 	"context"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 
 	"github.com/NRngnl/wireproxy-gui/internal/application"
 	"github.com/NRngnl/wireproxy-gui/internal/tui/screens"
@@ -35,7 +35,7 @@ func (m *model) refreshForwards() {
 	m.forwards.States = m.core.LocalForwardStates(item.ID)
 }
 
-func (m *model) updateForwards(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *model) updateForwards(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	action, cmd := m.forwards.HandleKey(msg)
 	return m.runForwardAction(action, cmd)
 }

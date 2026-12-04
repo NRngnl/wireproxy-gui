@@ -1,7 +1,7 @@
 package screens
 
 import (
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 )
 
 // Confirm is a minimal, reusable yes/no confirmation prompt used for
@@ -28,7 +28,7 @@ func NewConfirm(message string) *Confirm {
 // resolved and, if so, whether it was confirmed. Once resolved, the
 // Confirm's state is fixed; callers should discard it after reading the
 // result.
-func (c *Confirm) HandleKey(msg tea.KeyMsg) (resolved bool, confirmed bool) {
+func (c *Confirm) HandleKey(msg tea.KeyPressMsg) (resolved bool, confirmed bool) {
 	switch msg.String() {
 	case "y", "Y":
 		c.resolved = true

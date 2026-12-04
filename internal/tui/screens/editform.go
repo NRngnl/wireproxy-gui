@@ -3,7 +3,7 @@ package screens
 import (
 	"strconv"
 
-	"github.com/charmbracelet/huh"
+	"charm.land/huh/v2"
 
 	"github.com/NRngnl/wireproxy-gui/internal/profile"
 )
