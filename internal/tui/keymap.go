@@ -1,6 +1,6 @@
 package tui
 
-import "github.com/charmbracelet/bubbles/key"
+import "charm.land/bubbles/v2/key"
 
 // keyMap declares every key binding used by the TUI. Task 1 wires the
 // navigation and quit bindings; later tasks wire the remaining actions

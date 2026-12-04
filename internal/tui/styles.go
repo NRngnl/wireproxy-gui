@@ -1,19 +1,17 @@
 package tui
 
-import "github.com/charmbracelet/lipgloss"
+import "charm.land/lipgloss/v2"
 
 // Status colors mirror the hex values used for the tray icons in
 // internal/ui/app.go, so the TUI and desktop GUI read as the same product.
-const (
-	colorConnected     = lipgloss.Color("#34c759")
-	colorDisconnected  = lipgloss.Color("#8e8e93")
-	colorConnecting    = lipgloss.Color("#ff9500")
-	colorDisconnecting = lipgloss.Color("#ff9f0a")
-	colorError         = lipgloss.Color("#ff3b30")
+var (
+	colorConnected    = lipgloss.Color("#34c759")
+	colorDisconnected = lipgloss.Color("#8e8e93")
+	colorConnecting   = lipgloss.Color("#ff9500")
+	colorError        = lipgloss.Color("#ff3b30")
 )
 
-// Lipgloss picks up NO_COLOR and terminal capability detection natively via
-// termenv; styles here intentionally avoid forcing a color profile.
+// Lipgloss picks up NO_COLOR and terminal capability detection natively; styles here intentionally avoid forcing a color profile.
 var (
 	titleStyle = lipgloss.NewStyle().
 			Bold(true).

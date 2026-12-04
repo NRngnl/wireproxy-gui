@@ -5,8 +5,8 @@ import (
 	"net"
 	"strings"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/huh"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/huh/v2"
 
 	"github.com/NRngnl/wireproxy-gui/internal/connection"
 	"github.com/NRngnl/wireproxy-gui/internal/profile"
@@ -111,7 +111,7 @@ func (p *LocalForwardsPanel) HandleMsg(msg tea.Msg) (LocalForwardsAction, tea.Cm
 }
 
 // HandleKey routes a key press and reports the action for the owner to perform.
-func (p *LocalForwardsPanel) HandleKey(msg tea.KeyMsg) (LocalForwardsAction, tea.Cmd) {
+func (p *LocalForwardsPanel) HandleKey(msg tea.KeyPressMsg) (LocalForwardsAction, tea.Cmd) {
 	if p.Busy {
 		return LocalForwardsNone, nil
 	}
@@ -131,7 +131,7 @@ func (p *LocalForwardsPanel) HandleKey(msg tea.KeyMsg) (LocalForwardsAction, tea
 	return p.handleListKey(msg)
 }
 
-func (p *LocalForwardsPanel) handleListKey(msg tea.KeyMsg) (LocalForwardsAction, tea.Cmd) {
+func (p *LocalForwardsPanel) handleListKey(msg tea.KeyPressMsg) (LocalForwardsAction, tea.Cmd) {
 	switch msg.String() {
 	case "esc", "q":
 		return LocalForwardsClose, nil
@@ -160,7 +160,7 @@ func (p *LocalForwardsPanel) removeNote() string {
 	return ""
 }
 
-func (p *LocalForwardsPanel) handleFormKey(msg tea.KeyMsg) (LocalForwardsAction, tea.Cmd) {
+func (p *LocalForwardsPanel) handleFormKey(msg tea.KeyPressMsg) (LocalForwardsAction, tea.Cmd) {
 	if msg.String() == "esc" {
 		p.form = nil
 		return LocalForwardsNone, nil

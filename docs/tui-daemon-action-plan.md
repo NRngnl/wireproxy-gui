@@ -100,7 +100,7 @@ modification.
 ## 3. Framework Choice
 
 **Bubble Tea + Lipgloss + Bubbles + Huh** (the Charm stack). New `go.mod`
-deps: `github.com/charmbracelet/bubbletea`, `lipgloss`, `bubbles`, `huh`.
+deps: `charm.land/bubbletea/v2`, `lipgloss/v2`, `bubbles/v2`, `huh/v2`.
 
 Justification (both independent plans converged here):
 

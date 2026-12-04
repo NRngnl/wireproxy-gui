@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 )
 
 // shutdownTrackingApplication wraps fakeApplication and records whether
@@ -42,7 +42,7 @@ func TestRunCallsShutdownOnQuit(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- run(app, nil, tea.WithInput(input), tea.WithOutput(io.Discard), tea.WithoutSignals(), tea.WithoutRenderer())
+		done <- run(app, nil, false, tea.WithInput(input), tea.WithOutput(io.Discard), tea.WithoutSignals())
 	}()
 
 	select {
@@ -70,7 +70,7 @@ func TestRunReturnsShutdownErrorWhenRunSucceeds(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- run(app, nil, tea.WithInput(input), tea.WithOutput(io.Discard), tea.WithoutSignals(), tea.WithoutRenderer())
+		done <- run(app, nil, false, tea.WithInput(input), tea.WithOutput(io.Discard), tea.WithoutSignals())
 	}()
 
 	var err error

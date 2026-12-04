@@ -8,7 +8,8 @@ import (
 	"fmt"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/colorprofile"
 
 	"github.com/NRngnl/wireproxy-gui/internal/application"
 	"github.com/NRngnl/wireproxy-gui/internal/connection"
@@ -60,9 +61,12 @@ type changeMsg struct {
 
 // Run constructs and runs the Bubble Tea program for the terminal UI. It
 // blocks until the program exits and returns any error the program loop
-// surfaces.
-func Run(core Application, loadErr error) error {
-	return run(core, loadErr, tea.WithAltScreen())
+// surfaces. noColor forces plain ASCII output.
+func Run(core Application, loadErr error, noColor bool) error {
+	if noColor {
+		return run(core, loadErr, true, tea.WithColorProfile(colorprofile.Ascii))
+	}
+	return run(core, loadErr, true)
 }
 
 // run is the testable core of Run: it accepts explicit tea.ProgramOptions so
@@ -72,8 +76,9 @@ func Run(core Application, loadErr error) error {
 // core.Shutdown before returning, matching internal/ui/app.go's shutdown()
 // pattern: run.Run()'s error takes priority as the returned error when both
 // fail, but Shutdown is never skipped just because Run() errored.
-func run(core Application, loadErr error, opts ...tea.ProgramOption) error {
+func run(core Application, loadErr error, altScreen bool, opts ...tea.ProgramOption) error {
 	model := newModel(core, loadErr)
+	model.altScreen = altScreen
 	program := tea.NewProgram(model, opts...)
 	model.program = program
 
