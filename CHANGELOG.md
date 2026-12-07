@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.2](https://github.com/NRngnl/wireproxy-gui/compare/v0.5.1...v0.5.2) (2026-12-07)
+
+
+### Miscellaneous Chores
+
+* **release:** release 0.5.2 ([#42](https://github.com/NRngnl/wireproxy-gui/issues/42)) ([6ec4325](https://github.com/NRngnl/wireproxy-gui/commit/6ec4325477994d2da4e7f203cbddc8b7f2007b47))
+
 ## [0.5.1](https://github.com/NRngnl/wireproxy-gui/compare/v0.5.0...v0.5.1) (2026-11-24)
 
 
