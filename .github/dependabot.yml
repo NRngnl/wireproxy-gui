@@ -9,6 +9,9 @@ updates:
       time: "09:00"
       timezone: Asia/Tokyo
     open-pull-requests-limit: 5
+    commit-message:
+      prefix: fix
+      include: scope
     groups:
       go-dependencies:
         patterns:
@@ -22,6 +25,9 @@ updates:
       time: "09:30"
       timezone: Asia/Tokyo
     open-pull-requests-limit: 5
+    commit-message:
+      prefix: ci
+      include: scope
     groups:
       github-actions:
         patterns:
