@@ -12,15 +12,14 @@ type slotBudget struct {
 }
 
 func (b *slotBudget) tryAcquire() bool {
-	for {
-		cur := b.used.Load()
-		if cur >= b.limit {
-			return false
-		}
-		if b.used.CompareAndSwap(cur, cur+1) {
-			return true
-		}
+	if b.used.Load() >= b.limit {
+		return false
 	}
+	if b.used.Add(1) <= b.limit {
+		return true
+	}
+	b.used.Add(-1)
+	return false
 }
 
 func (b *slotBudget) release() {

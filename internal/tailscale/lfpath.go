@@ -60,14 +60,9 @@ func targetPath(status *ipnstate.Status, target string) connection.PeerPath {
 	if err != nil {
 		return connection.PeerPath{}
 	}
-	ip, err := resolveTarget(status, host)
+	_, peer, err := resolveTargetStatus(status, host)
 	if err != nil {
 		return connection.PeerPath{}
 	}
-	for _, peer := range status.Peer {
-		if containsAddr(peer.TailscaleIPs, ip) {
-			return peerPath(peer)
-		}
-	}
-	return connection.PeerPath{}
+	return peerPath(peer)
 }

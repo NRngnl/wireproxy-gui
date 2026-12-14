@@ -113,10 +113,10 @@ type Service struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu       sync.Mutex
+	mu       sync.RWMutex
 	profiles []profile.Profile
 	statuses map[string]Status
-	logs     map[string][]LogEntry
+	logs     map[string]*logRing
 	starts   map[string]*pendingStart
 	changes  chan Change
 	forwards sync.Mutex
@@ -134,7 +134,7 @@ func New(repository Repository, codec Codec, runtime Runtime) *Service {
 		ctx:        ctx,
 		cancel:     cancel,
 		statuses:   map[string]Status{},
-		logs:       map[string][]LogEntry{},
+		logs:       map[string]*logRing{},
 		starts:     map[string]*pendingStart{},
 		changes:    make(chan Change, 512),
 	}
@@ -156,7 +156,7 @@ func (s *Service) Load() error {
 	s.mu.Lock()
 	kept := make(map[string]bool, len(profiles))
 	statuses := make(map[string]Status, len(profiles))
-	logs := make(map[string][]LogEntry, len(profiles))
+	logs := make(map[string]*logRing, len(profiles))
 	for _, item := range profiles {
 		kept[item.ID] = true
 		statuses[item.ID] = StatusStopped
@@ -199,38 +199,32 @@ func (s *Service) Changes() <-chan Change {
 }
 
 func (s *Service) Profiles() []profile.Profile {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return cloneProfiles(s.profiles)
 }
 
 func (s *Service) Profile(profileID string) (profile.Profile, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	index := s.profileIndexLocked(profileID)
-	if index < 0 {
-		return profile.Profile{}, false
-	}
-	item := s.profiles[index]
-	item.LocalForwards = slices.Clone(item.LocalForwards)
-	return item, true
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.profileLocked(profileID)
 }
 
 func (s *Service) Status(profileID string) Status {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.statusLocked(profileID)
 }
 
 func (s *Service) Logs(profileID string) []LogEntry {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return append([]LogEntry(nil), s.logs[profileID]...)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.logs[profileID].snapshot()
 }
 
 func (s *Service) RuntimeLocked(profileID string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.runtimeLockedLocked(profileID)
 }
 
@@ -381,20 +375,22 @@ func (s *Service) Import(fileName string, data []byte) ([]profile.Profile, error
 
 // Export encodes selected profiles. A nil profileIDs slice exports all profiles.
 func (s *Service) Export(profileIDs []string) ([]byte, error) {
-	s.mu.Lock()
-	selected := cloneProfiles(s.profiles)
-	if profileIDs != nil {
+	s.mu.RLock()
+	var selected []profile.Profile
+	if profileIDs == nil {
+		selected = cloneProfiles(s.profiles)
+	} else {
 		selected = make([]profile.Profile, 0, len(profileIDs))
 		for _, profileID := range profileIDs {
 			index := s.profileIndexLocked(profileID)
 			if index < 0 {
-				s.mu.Unlock()
+				s.mu.RUnlock()
 				return nil, ErrProfileNotFound
 			}
-			selected = append(selected, cloneProfiles(s.profiles[index : index+1])[0])
+			selected = append(selected, cloneProfile(s.profiles[index]))
 		}
 	}
-	s.mu.Unlock()
+	s.mu.RUnlock()
 	return s.codec.EncodeExport(selected)
 }
 
@@ -420,7 +416,7 @@ func (s *Service) connect(profileID string, operation Operation, checkConflict b
 		s.mu.Unlock()
 		return ErrProfileNotFound
 	}
-	item := cloneProfiles(s.profiles[index : index+1])[0]
+	item := cloneProfile(s.profiles[index])
 	if checkConflict {
 		err := s.runningBindConflictLocked(item)
 		if err != nil {
@@ -500,7 +496,7 @@ func (s *Service) beginStartsLocked(profiles []profile.Profile, operation Operat
 			return starts, err
 		}
 		if started {
-			starts = append(starts, startRequest{ctx: ctx, profile: cloneProfiles([]profile.Profile{item})[0], pending: pending})
+			starts = append(starts, startRequest{ctx: ctx, profile: cloneProfile(item), pending: pending})
 		}
 	}
 	return starts, nil
@@ -617,10 +613,13 @@ func (s *Service) DisconnectAll() {
 	if s.runtime != nil {
 		s.runtime.StopAll()
 	}
-	profiles := cloneProfiles(s.profiles)
+	ids := make([]string, len(s.profiles))
+	for i, item := range s.profiles {
+		ids[i] = item.ID
+	}
 	s.mu.Unlock()
-	for _, item := range profiles {
-		s.notify(Change{ProfileID: item.ID})
+	for _, id := range ids {
+		s.notify(Change{ProfileID: id})
 	}
 }
 
@@ -739,7 +738,7 @@ func (s *Service) consumeRuntimeEvents() {
 
 func (s *Service) handleRuntimeEvent(event connection.Event) {
 	s.mu.Lock()
-	if s.profileIndexLocked(event.ProfileID) < 0 {
+	if _, ok := s.statuses[event.ProfileID]; !ok {
 		s.mu.Unlock()
 		return
 	}
@@ -853,12 +852,38 @@ func (s *Service) appendLogLocked(profileID string, at time.Time, message string
 	if message == "" {
 		return
 	}
-	entries := s.logs[profileID]
-	entries = append(entries, LogEntry{At: at, Message: message})
-	if len(entries) > maxLogEntries {
-		entries = entries[len(entries)-maxLogEntries:]
+	ring := s.logs[profileID]
+	if ring == nil {
+		ring = &logRing{}
+		s.logs[profileID] = ring
 	}
-	s.logs[profileID] = entries
+	ring.add(LogEntry{At: at, Message: message})
+}
+
+type logRing struct {
+	entries []LogEntry
+	next    int
+}
+
+func (r *logRing) add(entry LogEntry) {
+	if len(r.entries) < maxLogEntries {
+		if len(r.entries) == cap(r.entries) {
+			r.entries = slices.Grow(r.entries, min(max(cap(r.entries), 16), maxLogEntries-len(r.entries)))
+		}
+		r.entries = append(r.entries, entry)
+		return
+	}
+	r.entries[r.next] = entry
+	r.next = (r.next + 1) % maxLogEntries
+}
+
+func (r *logRing) snapshot() []LogEntry {
+	if r == nil || len(r.entries) == 0 {
+		return nil
+	}
+	out := make([]LogEntry, 0, len(r.entries))
+	out = append(out, r.entries[r.next:]...)
+	return append(out, r.entries[:r.next]...)
 }
 
 func (s *Service) notify(change Change) {
@@ -945,6 +970,11 @@ func nextAvailableImportPort(usedPorts map[int]bool, start int) (int, bool) {
 		}
 	}
 	return 0, false
+}
+
+func cloneProfile(item profile.Profile) profile.Profile {
+	item.LocalForwards = slices.Clone(item.LocalForwards)
+	return item
 }
 
 func cloneProfiles(profiles []profile.Profile) []profile.Profile {

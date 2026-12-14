@@ -22,7 +22,6 @@ import (
 	"github.com/NRngnl/wireproxy-gui/internal/profile"
 	"github.com/NRngnl/wireproxy-gui/internal/socksconn"
 	socks5 "github.com/things-go/go-socks5"
-	"github.com/things-go/go-socks5/bufferpool"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
@@ -54,7 +53,9 @@ const (
 	tailscaleStatusPollInterval    = time.Second
 	tailscaleStatusNoticeDelay     = 2 * time.Second
 	exitNodeReadyTimeout           = 5 * time.Second
+	exitNodeReadyInitialPoll       = 15 * time.Millisecond
 	exitNodeReadyPollInterval      = 100 * time.Millisecond
+	maxTCPForwardConns             = 1024
 	tailscaleLoginURLPrefix        = "Tailscale login required: open "
 	tailscaleLoginURLKeyPrefix     = "login-url|"
 	tsnetAuthURLLogPrefix          = "To start this tsnet server, restart with TS_AUTHKEY set, or go to: "
@@ -132,12 +133,11 @@ type realNode struct {
 }
 
 func (n *realNode) handleLog(format string, _ ...any) {
-	if !isPeerPathLog(format) {
+	fn := n.onPath.Load()
+	if fn == nil || !isPeerPathLog(format) {
 		return
 	}
-	if fn := n.onPath.Load(); fn != nil {
-		(*fn)()
-	}
+	(*fn)()
 }
 
 func (n *realNode) Up(ctx context.Context) (*ipnstate.Status, error) {
@@ -623,7 +623,11 @@ func (r *Runner) awaitExitNodePeers(ctx context.Context, node tsNode, cfg profil
 	}
 
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	var watchWG sync.WaitGroup
+	defer func() {
+		cancel()
+		watchWG.Wait()
+	}()
 
 	if status == nil {
 		fresh, statusErr := client.Status(waitCtx)
@@ -639,8 +643,30 @@ func (r *Runner) awaitExitNodePeers(ctx context.Context, node tsNode, cfg profil
 		}
 	}
 
-	ticker := time.NewTicker(pollInterval)
-	defer ticker.Stop()
+	var watchCh chan struct{}
+	if watcher, ok := node.(peerWatcher); ok {
+		watchCh = make(chan struct{}, 1)
+		signal := func() {
+			select {
+			case watchCh <- struct{}{}:
+			default:
+			}
+		}
+		watchWG.Go(func() {
+			_ = watcher.WatchPeers(waitCtx, func(s *ipnstate.Status) {
+				if hasReadyExitNodeStatus(exitNode, s) {
+					signal()
+				}
+			}, signal)
+		})
+	}
+
+	nextPoll := pollInterval
+	if r.exitNodeReadyPoll <= 0 {
+		nextPoll = min(exitNodeReadyInitialPoll, pollInterval)
+	}
+	timer := time.NewTimer(nextPoll)
+	defer timer.Stop()
 
 	for {
 		select {
@@ -651,20 +677,25 @@ func (r *Runner) awaitExitNodePeers(ctx context.Context, node tsNode, cfg profil
 				return nil, ctx.Err()
 			}
 			return nil, fmt.Errorf("%w to resolve exit node %q", errNoExitNodePeers, exitNode)
-		case <-ticker.C:
-			fresh, statusErr := client.Status(waitCtx)
-			if statusErr != nil {
-				if ctx.Err() != nil {
-					return nil, ctx.Err()
-				}
-				if waitCtx.Err() != nil {
-					continue
-				}
-				return nil, statusErr
+		case <-watchCh:
+		case <-timer.C:
+			if r.exitNodeReadyPoll <= 0 && nextPoll < pollInterval {
+				nextPoll = min(nextPoll*2, pollInterval)
 			}
-			if hasReadyExitNodeStatus(exitNode, fresh) {
-				return fresh, nil
+			timer.Reset(nextPoll)
+		}
+		fresh, statusErr := client.Status(waitCtx)
+		if statusErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
+			if waitCtx.Err() != nil {
+				continue
+			}
+			return nil, statusErr
+		}
+		if hasReadyExitNodeStatus(exitNode, fresh) {
+			return fresh, nil
 		}
 	}
 }
@@ -911,7 +942,7 @@ func (r *Runner) runSocks5(ctx context.Context, p profile.Profile, node tsNode, 
 		if strings.HasPrefix(network, "udp") {
 			return socksconn.WrapUDP(conn, timeouts.UDPIdle), nil
 		}
-		return socksconn.WrapTCP(socksReplyConn{Conn: conn}, timeouts.TCPIdle, timeouts.Drain), nil
+		return wrapSocksTCP(conn, timeouts), nil
 	}
 
 	assocHandle := socksconn.AssociateHandler(ctx, dialFn, func(err error) {
@@ -929,7 +960,7 @@ func (r *Runner) runSocks5(ctx context.Context, p profile.Profile, node tsNode, 
 			if err != nil {
 				return nil, err
 			}
-			return socksconn.WrapTCP(socksReplyConn{Conn: conn}, timeouts.TCPIdle, timeouts.Drain), nil
+			return wrapSocksTCP(conn, timeouts), nil
 		}),
 		// NOTE: WithDial backs SOCKS5 UDP ASSOCIATE (go-socks5's handleAssociate reads
 		// only WithDial, never WithDialAndRequest).
@@ -946,7 +977,7 @@ func (r *Runner) runSocks5(ctx context.Context, p profile.Profile, node tsNode, 
 			return nil
 		}),
 		socks5.WithRule(socks5.NewPermitConnAndAss()),
-		socks5.WithBufferPool(bufferpool.NewPool(socksconn.BufferSize)),
+		socks5.WithBufferPool(sharedSocksBuffers),
 	)
 	return server.Serve(wrappedLn)
 }
@@ -1008,16 +1039,23 @@ func selfTailscaleIP(status *ipnstate.Status) (netip.Addr, error) {
 	return status.TailscaleIPs[0], nil
 }
 
-// relayTCPForward accepts connections on listener and relays each one to
-// rule.TargetAddr on the local network via a plain net.Dial (not
-// node.Dial, since the LAN target is not itself a tailnet peer). It does
-// not emit EventStopped/EventError-for-cancellation or call
-// r.removeProcess; only the SOCKS5 goroutine owns overall process teardown.
-// It emits EventError for operational failures that are not due to context
-// cancellation or a closed listener.
 func (r *Runner) relayTCPForward(ctx context.Context, _ tsNode, listener net.Listener, rule profile.PortForward, profileID, profileName string) {
+	stop := context.AfterFunc(ctx, func() {
+		_ = listener.Close()
+	})
+	defer stop()
+
 	timeouts := r.timeouts.WithDefaults()
+	dialer := &net.Dialer{KeepAlive: tailnetKeepAlive}
+	slots := make(chan struct{}, maxTCPForwardConns)
+	var relays sync.WaitGroup
+	defer relays.Wait()
 	for {
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
 		conn, err := listener.Accept()
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
@@ -1026,13 +1064,16 @@ func (r *Runner) relayTCPForward(ctx context.Context, _ tsNode, listener net.Lis
 			r.emitForwardError(rule, err, profileID, profileName)
 			return
 		}
-		go relayTCPConn(ctx, conn, rule.TargetAddr, timeouts)
+		relays.Go(func() {
+			defer func() { <-slots }()
+			relayTCPConn(ctx, dialer, conn, rule.TargetAddr, timeouts)
+		})
 	}
 }
 
-func relayTCPConn(ctx context.Context, conn net.Conn, targetAddr string, timeouts socksconn.Timeouts) {
+func relayTCPConn(ctx context.Context, dialer *net.Dialer, conn net.Conn, targetAddr string, timeouts socksconn.Timeouts) {
+	tuneTailnetTCP(conn)
 	dialCtx, cancel := socksconn.DialContext(ctx, ctx, timeouts.Dial)
-	var dialer net.Dialer
 	target, err := dialer.DialContext(dialCtx, "tcp", targetAddr)
 	cancel()
 	if err != nil {
@@ -1043,139 +1084,12 @@ func relayTCPConn(ctx context.Context, conn net.Conn, targetAddr string, timeout
 }
 
 func (r *Runner) relayUDPForward(ctx context.Context, _ tsNode, packetConn net.PacketConn, rule profile.PortForward, profileID, profileName string) {
-	timeouts := r.timeouts.WithDefaults()
-	dialTimeout := timeouts.Dial
-	udpIdleTimeout := timeouts.UDPIdle
-
-	type udpSession struct {
-		conn net.Conn
+	emitErr := func(err error) {
+		r.emitForwardError(rule, err, profileID, profileName)
 	}
-
-	var mu sync.Mutex
-	sessions := map[string]*udpSession{}
-
-	closeAll := func() {
-		_ = packetConn.Close()
-		mu.Lock()
-		for key, sess := range sessions {
-			_ = sess.conn.Close()
-			delete(sessions, key)
-		}
-		mu.Unlock()
-	}
-	defer closeAll()
-
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-ctx.Done():
-			closeAll()
-		case <-done:
-		}
-	}()
-
-	getOrDialSession := func(key string, srcAddr net.Addr) (*udpSession, error) {
-		mu.Lock()
-		sess := sessions[key]
-		mu.Unlock()
-		if sess != nil {
-			return sess, nil
-		}
-
-		dialCtx, cancel := socksconn.DialContext(ctx, ctx, dialTimeout)
-		var dialer net.Dialer
-		targetConn, dialErr := dialer.DialContext(dialCtx, "udp", rule.TargetAddr)
-		cancel()
-		if dialErr != nil {
-			return nil, dialErr
-		}
-		wrappedConn := socksconn.WrapUDP(targetConn, udpIdleTimeout)
-
-		mu.Lock()
-		if existing := sessions[key]; existing != nil {
-			mu.Unlock()
-			_ = wrappedConn.Close()
-			return existing, nil
-		}
-		sess = &udpSession{conn: wrappedConn}
-		sessions[key] = sess
-		mu.Unlock()
-
-		go func(source net.Addr, session *udpSession) {
-			defer func() {
-				_ = session.conn.Close()
-				mu.Lock()
-				if sessions[key] == session {
-					delete(sessions, key)
-				}
-				mu.Unlock()
-			}()
-			replyBuf := make([]byte, 64*1024)
-			for {
-				rn, readErr := session.conn.Read(replyBuf)
-				if rn > 0 || readErr == nil {
-					_, writeErr := packetConn.WriteTo(replyBuf[:rn], source)
-					if writeErr != nil {
-						if ctx.Err() == nil && !errors.Is(writeErr, net.ErrClosed) {
-							r.emitForwardError(rule, writeErr, profileID, profileName)
-						}
-						return
-					}
-				}
-				if readErr != nil {
-					return
-				}
-				if ctx.Err() != nil {
-					return
-				}
-			}
-		}(srcAddr, sess)
-
-		return sess, nil
-	}
-
-	removeSession := func(key string, sess *udpSession) {
-		mu.Lock()
-		if sessions[key] == sess {
-			delete(sessions, key)
-		}
-		mu.Unlock()
-		_ = sess.conn.Close()
-	}
-
-	buf := make([]byte, 64*1024)
-	for {
-		n, srcAddr, err := packetConn.ReadFrom(buf)
-		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
-				return
-			}
-			r.emitForwardError(rule, err, profileID, profileName)
-			return
-		}
-		payload := make([]byte, n)
-		copy(payload, buf[:n])
-
-		key := srcAddr.String()
-		sess, dialErr := getOrDialSession(key, srcAddr)
-		if dialErr != nil {
-			continue
-		}
-
-		_, writeErr := sess.conn.Write(payload)
-		if writeErr != nil {
-			removeSession(key, sess)
-			if errors.Is(writeErr, net.ErrClosed) {
-				sess, dialErr = getOrDialSession(key, srcAddr)
-				if dialErr == nil {
-					_, retryErr := sess.conn.Write(payload)
-					if retryErr != nil {
-						removeSession(key, sess)
-					}
-				}
-			}
-		}
+	err := newUDPForward(ctx, packetConn, rule.TargetAddr, r.timeouts.WithDefaults(), emitErr).run()
+	if err != nil {
+		emitErr(err)
 	}
 }
 
@@ -1200,6 +1114,16 @@ func (r *Runner) emitForwardError(rule profile.PortForward, err error, profileID
 
 type socksReplyConn struct {
 	net.Conn
+}
+
+func wrapSocksTCP(conn net.Conn, timeouts socksconn.Timeouts) net.Conn {
+	tuneTailnetTCP(conn)
+	return socksconn.WrapTCP(socksReplyConn{Conn: conn}, timeouts.TCPIdle, timeouts.Drain)
+}
+
+// Unwrap returns the dialed tailnet connection so socket tuning can reach the gVisor endpoint.
+func (c socksReplyConn) Unwrap() net.Conn {
+	return c.Conn
 }
 
 func (c socksReplyConn) CloseWrite() error {

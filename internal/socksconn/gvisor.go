@@ -10,14 +10,39 @@ import (
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
+const (
+	maxUnwrapDepth      = 8
+	udpSocketBufferSize = 4 * 1024 * 1024
+)
+
 var (
 	tcpipEndpointType = reflect.TypeFor[tcpip.Endpoint]()
 	waiterQueueType   = reflect.TypeFor[*waiter.Queue]()
 )
 
+func unwrapConn(conn net.Conn) net.Conn {
+	for range maxUnwrapDepth {
+		u, ok := conn.(interface{ Unwrap() net.Conn })
+		if !ok {
+			break
+		}
+		inner := u.Unwrap()
+		if inner == nil || inner == conn {
+			break
+		}
+		conn = inner
+	}
+	return conn
+}
+
 // GvisorEndpoint returns the gVisor endpoint and waiter queue behind a
-// *gonet.TCPConn or *gonet.UDPConn, which do not export them.
+// *gonet.TCPConn or *gonet.UDPConn, unwrapping any net.Conn wrappers that
+// implement Unwrap() net.Conn.
 func GvisorEndpoint(conn net.Conn) (tcpip.Endpoint, *waiter.Queue, bool) {
+	if conn == nil {
+		return nil, nil, false
+	}
+	conn = unwrapConn(conn)
 	switch conn.(type) {
 	case *gonet.TCPConn, *gonet.UDPConn:
 	default:
@@ -49,15 +74,71 @@ func GvisorEndpoint(conn net.Conn) (tcpip.Endpoint, *waiter.Queue, bool) {
 	return ep, wq, true
 }
 
-func enableGvisorKeepAlive(conn net.Conn, period time.Duration) bool {
-	ep, _, ok := GvisorEndpoint(conn)
-	if !ok {
-		return false
+// TuneTCPConn enables low-latency TCP options (TCP_NODELAY, gVisor QuickAck)
+// and TCP keepalive on conn, unwrapping any net.Conn wrappers that implement
+// Unwrap() net.Conn.
+func TuneTCPConn(conn net.Conn) {
+	if conn == nil {
+		return
 	}
-	idle := tcpip.KeepaliveIdleOption(period)
-	interval := tcpip.KeepaliveIntervalOption(period)
-	_ = ep.SetSockOpt(&idle)
-	_ = ep.SetSockOpt(&interval)
-	ep.SocketOptions().SetKeepAlive(true)
-	return true
+	if ep, _, ok := GvisorEndpoint(conn); ok {
+		idle := tcpip.KeepaliveIdleOption(keepAlivePeriod)
+		interval := tcpip.KeepaliveIntervalOption(keepAlivePeriod)
+		_ = ep.SetSockOpt(&idle)
+		_ = ep.SetSockOpt(&interval)
+		opts := ep.SocketOptions()
+		opts.SetKeepAlive(true)
+		opts.SetDelayOption(false)
+		opts.SetQuickAck(true)
+		return
+	}
+
+	var noDelayDone, keepAliveDone, keepAlivePeriodDone bool
+	cur := conn
+	for range maxUnwrapDepth + 1 {
+		if !noDelayDone {
+			if nd, ok := cur.(interface{ SetNoDelay(bool) error }); ok {
+				_ = nd.SetNoDelay(true)
+				noDelayDone = true
+			}
+		}
+		if !keepAliveDone {
+			if ka, ok := cur.(interface{ SetKeepAlive(bool) error }); ok {
+				_ = ka.SetKeepAlive(true)
+				keepAliveDone = true
+			}
+		}
+		if !keepAlivePeriodDone {
+			if kp, ok := cur.(interface{ SetKeepAlivePeriod(time.Duration) error }); ok {
+				_ = kp.SetKeepAlivePeriod(keepAlivePeriod)
+				keepAlivePeriodDone = true
+			}
+		}
+		if noDelayDone && keepAliveDone && keepAlivePeriodDone {
+			return
+		}
+		u, ok := cur.(interface{ Unwrap() net.Conn })
+		if !ok {
+			return
+		}
+		next := u.Unwrap()
+		if next == nil || next == cur {
+			return
+		}
+		cur = next
+	}
+}
+
+// TuneUDPConn applies best-effort socket buffer sizing to conn for
+// high-throughput UDP relays.
+func TuneUDPConn(conn net.PacketConn) {
+	if conn == nil {
+		return
+	}
+	if rb, ok := conn.(interface{ SetReadBuffer(int) error }); ok {
+		_ = rb.SetReadBuffer(udpSocketBufferSize)
+	}
+	if wb, ok := conn.(interface{ SetWriteBuffer(int) error }); ok {
+		_ = wb.SetWriteBuffer(udpSocketBufferSize)
+	}
 }

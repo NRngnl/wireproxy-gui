@@ -1,6 +1,7 @@
 package localforward
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +19,8 @@ import (
 var (
 	errGvisorRead = errors.New("gvisor udp read")
 )
+
+const gvisorReadBatch = 64
 
 type udpSessionConn interface {
 	Write([]byte) (int, error)
@@ -57,6 +60,8 @@ type gvisorUDPConn struct {
 	created     time.Time
 	lastActive  atomic.Int64
 	closed      atomic.Bool
+	src         bytes.Reader
+	dst         tcpip.SliceWriter
 }
 
 func newGvisorUDPConn(raw net.Conn, idleTimeout time.Duration) (*gvisorUDPConn, bool) {
@@ -85,9 +90,18 @@ func (c *gvisorUDPConn) idleRemaining(now time.Time) time.Duration {
 	return time.Duration(c.lastActive.Load()) + c.idleTimeout - now.Sub(c.created)
 }
 
+// NOTE: Write is not safe for concurrent use; serveUDP hands the single writer role from the dialing goroutine
+// to the read loop under the session mutex.
 func (c *gvisorUDPConn) Write(p []byte) (int, error) {
 	if c.closed.Load() {
 		return 0, net.ErrClosed
+	}
+	c.src.Reset(p)
+	sent, terr := c.ep.Write(&c.src, tcpip.WriteOptions{})
+	c.src.Reset(nil)
+	if terr == nil {
+		c.recordActivity()
+		return int(sent), nil
 	}
 	n, err := c.raw.Write(p)
 	if err != nil {
@@ -134,28 +148,38 @@ func (c *gvisorUDPConn) readLoop(handle func([]byte)) error {
 				return os.ErrDeadlineExceeded
 			}
 		}
-		retry, err := c.readOnce(handle)
-		if err != nil || !retry {
+		err := c.drain(handle)
+		if err != nil {
 			return err
 		}
 	}
 }
 
-func (c *gvisorUDPConn) readOnce(handle func([]byte)) (bool, error) {
+func (c *gvisorUDPConn) drain(handle func([]byte)) error {
 	bufPtr := replyBuffers.Get().(*[]byte)
-	defer replyBuffers.Put(bufPtr)
-	w := tcpip.SliceWriter(*bufPtr)
-	res, terr := c.ep.Read(&w, tcpip.ReadOptions{})
-	if terr != nil {
-		if _, ok := terr.(*tcpip.ErrWouldBlock); ok {
-			return true, nil
-		}
-		if _, ok := terr.(*tcpip.ErrClosedForReceive); ok {
-			return false, io.EOF
-		}
-		return false, fmt.Errorf("%w: %s", errGvisorRead, terr.String())
+	read, err := c.readBatch(*bufPtr, handle)
+	c.dst = nil
+	replyBuffers.Put(bufPtr)
+	if read > 0 {
+		c.recordActivity()
 	}
-	c.recordActivity()
-	handle((*bufPtr)[:res.Count])
-	return true, nil
+	return err
+}
+
+func (c *gvisorUDPConn) readBatch(buf []byte, handle func([]byte)) (int, error) {
+	for read := range gvisorReadBatch {
+		c.dst = buf
+		res, terr := c.ep.Read(&c.dst, tcpip.ReadOptions{})
+		if terr != nil {
+			switch terr.(type) {
+			case *tcpip.ErrWouldBlock:
+				return read, nil
+			case *tcpip.ErrClosedForReceive:
+				return read, io.EOF
+			}
+			return read, fmt.Errorf("%w: %s", errGvisorRead, terr.String())
+		}
+		handle(buf[:res.Count])
+	}
+	return gvisorReadBatch, nil
 }

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"sync"
 
+	"github.com/NRngnl/wireproxy-gui/internal/connection"
 	"github.com/NRngnl/wireproxy-gui/internal/localforward"
 	"tailscale.com/wgengine/netstack"
 )
@@ -24,6 +25,8 @@ type userspaceDialer interface {
 
 // DialUserspace dials through the embedded netstack only. tsnet's own Dial falls
 // back to host DNS and the host network on a miss, so it is never used here.
+// TCP connections get Nagle disabled and keepalives shorter than magicsock's
+// session timeout so idle forwards keep the direct UDP path warm.
 func (n *realNode) DialUserspace(ctx context.Context, network string, remote netip.AddrPort) (net.Conn, error) {
 	impl, ok := n.server.Sys().Netstack.GetOK()
 	if !ok {
@@ -34,9 +37,18 @@ func (n *realNode) DialUserspace(ctx context.Context, network string, remote net
 		return nil, errNoNetstack
 	}
 	if network == "udp" {
-		return ns.DialContextUDP(ctx, remote)
+		conn, err := ns.DialContextUDP(ctx, remote)
+		if err != nil {
+			return nil, err
+		}
+		return conn, nil
 	}
-	return ns.DialContextTCP(ctx, remote)
+	conn, err := ns.DialContextTCP(ctx, remote)
+	if err != nil {
+		return nil, err
+	}
+	tuneTailnetTCP(conn)
+	return conn, nil
 }
 
 func localForwardDialer(node tsNode, peers *peerView) localforward.Dialer {
@@ -61,13 +73,16 @@ func dialTailnet(ctx context.Context, node tsNode, peers *peerView, network, add
 	if err != nil {
 		return nil, err
 	}
-	ip, err := peers.resolve(ctx, host)
+	ip, peer, err := peers.lookup(ctx, host)
 	if err != nil {
 		return nil, err
 	}
 	conn, err := dialer.DialUserspace(ctx, network, netip.AddrPortFrom(ip, uint16(port)))
 	if err != nil {
 		return nil, err
+	}
+	if peer == nil || peerPath(peer).Kind != connection.PeerPathUnknown {
+		return conn, nil
 	}
 	if network == "udp" {
 		return &kickOnFirstWriteConn{Conn: conn, kick: peers.kick}, nil

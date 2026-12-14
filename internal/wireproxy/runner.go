@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,7 +18,6 @@ import (
 	"github.com/NRngnl/wireproxy-gui/internal/profile"
 	"github.com/NRngnl/wireproxy-gui/internal/socksconn"
 	socks5 "github.com/things-go/go-socks5"
-	"github.com/things-go/go-socks5/bufferpool"
 	upstream "github.com/windtf/wireproxy"
 	"golang.zx2c4.com/wireguard/device"
 )
@@ -53,7 +53,7 @@ type Runner struct {
 	serveSocks5    func(context.Context, profile.Profile, *upstream.Socks5Config, *upstream.VirtualTun, net.Listener) error
 	listen         func(network, address string) (net.Listener, error)
 	dialTun        func(context.Context, *upstream.VirtualTun, string, string) (net.Conn, error)
-	resolveTun     func(context.Context, *upstream.VirtualTun, string) (context.Context, net.IP, error)
+	resolveTun     func(context.Context, *upstream.VirtualTun, string) (netip.Addr, error)
 
 	timeouts socksconn.Timeouts
 
@@ -84,8 +84,12 @@ func NewRunner() *Runner {
 		dialTun: func(ctx context.Context, tun *upstream.VirtualTun, network, addr string) (net.Conn, error) {
 			return tun.Tnet.DialContext(ctx, network, addr)
 		},
-		resolveTun: func(ctx context.Context, tun *upstream.VirtualTun, name string) (context.Context, net.IP, error) {
-			return tun.Resolve(ctx, name)
+		resolveTun: func(ctx context.Context, tun *upstream.VirtualTun, name string) (netip.Addr, error) {
+			addr, err := tun.ResolveAddrWithContext(ctx, name)
+			if err != nil {
+				return netip.Addr{}, err
+			}
+			return *addr, nil
 		},
 		timeouts: socksconn.Timeouts{}.WithDefaults(),
 	}
@@ -277,11 +281,14 @@ func (r *Runner) runSocks5(ctx context.Context, p profile.Profile, config *upstr
 	defer assocWG.Wait()
 
 	dialFn := func(reqCtx context.Context, network, addr string) (net.Conn, error) {
+		dialCtx := reqCtx
 		if resolveCancel, ok := reqCtx.Value(resolveCancelKey{}).(context.CancelFunc); ok {
 			defer resolveCancel()
+		} else {
+			var cancel context.CancelFunc
+			dialCtx, cancel = socksconn.DialContext(ctx, reqCtx, timeouts.Dial)
+			defer cancel()
 		}
-		dialCtx, cancel := socksconn.DialContext(ctx, reqCtx, timeouts.Dial)
-		defer cancel()
 		conn, err := r.dialTun(dialCtx, tun, network, addr)
 		if err != nil {
 			return nil, err
@@ -323,14 +330,36 @@ func (r *Runner) runSocks5(ctx context.Context, p profile.Profile, config *upstr
 		socks5.WithResolver(boundedResolver{
 			parentCtx: ctx,
 			timeout:   timeouts.Dial,
-			resolve: func(resolveCtx context.Context, name string) (context.Context, net.IP, error) {
-				return r.resolveTun(resolveCtx, tun, name)
-			},
+			cache: newDNSCache(ctx, timeouts.Dial, func(resolveCtx context.Context, name string) (netip.Addr, time.Duration, error) {
+				addr, err := r.resolveTun(resolveCtx, tun, name)
+				return addr, dnsDefaultTTL, err
+			}),
 		}),
 		socks5.WithAuthMethods(authMethods),
-		socks5.WithBufferPool(bufferpool.NewPool(socksconn.BufferSize)),
+		socks5.WithBufferPool(sharedSocksBufferPool),
 	)
 	return server.Serve(wrappedLn)
+}
+
+type socksBufferPool struct {
+	pool sync.Pool
+}
+
+var sharedSocksBufferPool = &socksBufferPool{
+	pool: sync.Pool{
+		New: func() any { return new([socksconn.BufferSize]byte) },
+	},
+}
+
+func (p *socksBufferPool) Get() []byte {
+	return p.pool.Get().(*[socksconn.BufferSize]byte)[:0]
+}
+
+func (p *socksBufferPool) Put(buf []byte) {
+	if cap(buf) != socksconn.BufferSize {
+		return
+	}
+	p.pool.Put((*[socksconn.BufferSize]byte)(buf[:cap(buf)]))
 }
 
 type resolveCancelKey struct{}
@@ -338,21 +367,24 @@ type resolveCancelKey struct{}
 type boundedResolver struct {
 	parentCtx context.Context
 	timeout   time.Duration
-	resolve   func(context.Context, string) (context.Context, net.IP, error)
+	cache     *dnsCache
 }
 
 func (r boundedResolver) Resolve(reqCtx context.Context, name string) (context.Context, net.IP, error) {
+	if ip, ok := r.cache.cachedIP(name); ok {
+		return reqCtx, ip, nil
+	}
+	addr, err := netip.ParseAddr(name)
+	if err == nil {
+		return reqCtx, addr.AsSlice(), nil
+	}
 	dialCtx, cancel := socksconn.DialContext(r.parentCtx, reqCtx, r.timeout)
-	ctxWithCancel := context.WithValue(dialCtx, resolveCancelKey{}, cancel)
-	resolvedCtx, ip, err := r.resolve(ctxWithCancel, name)
+	entry, err := r.cache.lookupEntry(dialCtx, name)
 	if err != nil {
 		cancel()
 		return nil, nil, err
 	}
-	if resolvedCtx == nil {
-		resolvedCtx = ctxWithCancel
-	}
-	return resolvedCtx, ip, nil
+	return context.WithValue(dialCtx, resolveCancelKey{}, cancel), entry.ip, nil
 }
 
 func (r *Runner) removeProcess(profileID string, proc *process) {

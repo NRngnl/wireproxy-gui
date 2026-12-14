@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -834,14 +835,14 @@ func TestRunSocks5DialTimeoutAndCancellation(t *testing.T) {
 			Drain:   time.Second,
 			UDPIdle: time.Second,
 		}
-		runner.resolveTun = func(resolveCtx context.Context, _ *upstream.VirtualTun, _ string) (context.Context, net.IP, error) {
+		runner.resolveTun = func(resolveCtx context.Context, _ *upstream.VirtualTun, _ string) (netip.Addr, error) {
 			timer := time.NewTimer(resolveDelay)
 			defer timer.Stop()
 			select {
 			case <-timer.C:
-				return resolveCtx, net.ParseIP("127.0.0.1"), nil
+				return netip.MustParseAddr("127.0.0.1"), nil
 			case <-resolveCtx.Done():
-				return nil, nil, resolveCtx.Err()
+				return netip.Addr{}, resolveCtx.Err()
 			}
 		}
 		runner.dialTun = func(dialCtx context.Context, _ *upstream.VirtualTun, _, _ string) (net.Conn, error) {
@@ -925,11 +926,11 @@ func TestRunSocks5DialTimeoutAndCancellation(t *testing.T) {
 			Drain:   time.Second,
 			UDPIdle: time.Second,
 		}
-		runner.resolveTun = func(resolveCtx context.Context, _ *upstream.VirtualTun, _ string) (context.Context, net.IP, error) {
+		runner.resolveTun = func(resolveCtx context.Context, _ *upstream.VirtualTun, _ string) (netip.Addr, error) {
 			close(resolveStarted)
 			<-resolveCtx.Done()
 			resolveErrCh <- resolveCtx.Err()
-			return nil, nil, resolveCtx.Err()
+			return netip.Addr{}, resolveCtx.Err()
 		}
 
 		go func() {

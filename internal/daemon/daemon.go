@@ -79,14 +79,14 @@ func Run(ctx context.Context, core Application, loadErr error, logger *slog.Logg
 				changes = nil
 				continue
 			}
-			logger.Info("application change",
-				"profile_id", change.ProfileID,
-				"operation", string(change.Operation),
-				"runtime_event", string(change.RuntimeEvent),
-				"error", errString(change.Err),
+			logger.LogAttrs(ctx, slog.LevelInfo, "application change",
+				slog.String("profile_id", change.ProfileID),
+				slog.String("operation", string(change.Operation)),
+				slog.String("runtime_event", string(change.RuntimeEvent)),
+				slog.String("error", errString(change.Err)),
 			)
 			if change.RuntimeEvent == connection.EventLocalForwardChanged {
-				logLocalForwards(logger, core, change.ProfileID)
+				logLocalForwards(ctx, logger, core, change.ProfileID)
 			}
 		case <-hangup:
 			logger.Info("reload requested (SIGHUP)")
@@ -123,14 +123,14 @@ func errString(err error) string {
 	return err.Error()
 }
 
-func logLocalForwards(logger *slog.Logger, core Application, profileID string) {
+func logLocalForwards(ctx context.Context, logger *slog.Logger, core Application, profileID string) {
 	for _, state := range core.LocalForwardStates(profileID) {
-		logger.Info("local forward",
-			"profile_id", profileID,
-			"protocol", string(state.Key.Protocol),
-			"listen", state.Key.ListenAddr,
-			"status", string(state.Status),
-			"error", state.Err,
+		logger.LogAttrs(ctx, slog.LevelInfo, "local forward",
+			slog.String("profile_id", profileID),
+			slog.String("protocol", string(state.Key.Protocol)),
+			slog.String("listen", state.Key.ListenAddr),
+			slog.String("status", string(state.Status)),
+			slog.String("error", state.Err),
 		)
 	}
 }
