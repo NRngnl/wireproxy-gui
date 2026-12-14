@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,7 +45,7 @@ func TestStartRejectsWireGuardProfile(t *testing.T) {
 		return nil, nil
 	}
 
-	err := runner.Start(context.Background(), profile.New("wg", "", 1080))
+	err := runner.Start(t.Context(), profile.New("wg", "", 1080))
 	if !errors.Is(err, ErrNotTailscale) {
 		t.Fatalf("expected ErrNotTailscale, got %v", err)
 	}
@@ -79,7 +80,7 @@ func TestStartBindsBeforeNodeUp(t *testing.T) {
 	}
 	p := profile.NewTailscale("tailnet", 18080)
 
-	err := runner.Start(context.Background(), p)
+	err := runner.Start(t.Context(), p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +91,7 @@ func TestStartBindsBeforeNodeUp(t *testing.T) {
 		t.Fatal("profile should be running after Start")
 	}
 
-	err = runner.StopAllAndWait(context.Background())
+	err = runner.StopAllAndWait(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +118,7 @@ func TestStartCleansUpWhenNodeUpFails(t *testing.T) {
 	}
 	p := profile.NewTailscale("tailnet", 18081)
 
-	err := runner.Start(context.Background(), p)
+	err := runner.Start(t.Context(), p)
 	if !errors.Is(err, errTestUp) {
 		t.Fatalf("expected wrapped up error, got %v", err)
 	}
@@ -170,7 +171,7 @@ func TestStartLogsMachineAuthApprovalWaitWhileNodeUpIsPending(t *testing.T) {
 
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- runner.Start(context.Background(), p)
+		errCh <- runner.Start(t.Context(), p)
 	}()
 
 	waitForRunnerLog(t, runner.Events(), tailscaleMachineAuthMessage)
@@ -187,7 +188,7 @@ func TestStartLogsMachineAuthApprovalWaitWhileNodeUpIsPending(t *testing.T) {
 		t.Fatal("Start did not return after node.Up completed")
 	}
 
-	err := runner.StopAllAndWait(context.Background())
+	err := runner.StopAllAndWait(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +256,7 @@ func TestStartWaitsForExplicitExitNodePeersBeforeServing(t *testing.T) {
 			t.Fatal("timed out waiting for serveSocks5")
 		}
 
-		err = runner.StopAllAndWait(context.Background())
+		err = runner.StopAllAndWait(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -399,7 +400,7 @@ func TestStopAfterNodeReadyBeforeStartedDoesNotEmitStarted(t *testing.T) {
 		return node, nil
 	}
 
-	err := runner.Start(context.Background(), p)
+	err := runner.Start(t.Context(), p)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
@@ -467,7 +468,7 @@ func TestStartPortForwardsBindsEachConfiguredRule(t *testing.T) {
 		{ListenPort: 9002, Protocol: profile.PortForwardUDP, TargetAddr: "127.0.0.1:9102"},
 	}
 
-	err := runner.Start(context.Background(), p)
+	err := runner.Start(t.Context(), p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -476,8 +477,8 @@ func TestStartPortForwardsBindsEachConfiguredRule(t *testing.T) {
 	}
 
 	mu.Lock()
-	gotListen := append([]listenCall{}, listenCalls...)
-	gotPacket := append([]listenCall{}, packetCalls...)
+	gotListen := slices.Clone(listenCalls)
+	gotPacket := slices.Clone(packetCalls)
 	mu.Unlock()
 
 	if len(gotListen) != 1 || gotListen[0].network != "tcp" || gotListen[0].addr != ":9001" {
@@ -502,7 +503,7 @@ func TestStartPortForwardsBindsEachConfiguredRule(t *testing.T) {
 		t.Fatalf("ListenPacket addr = %q, must not be a bare \":port\" form", gotPacket[0].addr)
 	}
 
-	err = runner.StopAllAndWait(context.Background())
+	err = runner.StopAllAndWait(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -529,7 +530,7 @@ func TestPortForwardBindFailureAbortsStart(t *testing.T) {
 		{ListenPort: 9003, Protocol: profile.PortForwardTCP, TargetAddr: "127.0.0.1:9103"},
 	}
 
-	err := runner.Start(context.Background(), p)
+	err := runner.Start(t.Context(), p)
 	if !errors.Is(err, errForwardListen) {
 		t.Fatalf("expected wrapped forward listen error, got %v", err)
 	}
@@ -546,7 +547,7 @@ func TestPortForwardBindFailureAbortsStart(t *testing.T) {
 
 func TestRelayTCPForwardRoundTripsPayload(t *testing.T) {
 	runner := NewRunner()
-	bg := context.Background()
+	bg := t.Context()
 	var lc net.ListenConfig
 
 	fwdListener, err := lc.Listen(bg, "tcp", "127.0.0.1:0")
@@ -634,7 +635,7 @@ func TestRelayTCPForwardRoundTripsPayload(t *testing.T) {
 
 func TestRelayUDPForwardRoundTripsPayload(t *testing.T) {
 	runner := NewRunner()
-	bg := context.Background()
+	bg := t.Context()
 
 	fwdConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
 	if err != nil {
@@ -779,7 +780,7 @@ func TestRelayUDPForwardOperationalErrorIncludesProfileID(t *testing.T) {
 }
 
 func TestProcessCloseClosesForwardListeners(t *testing.T) {
-	_, cancel := context.WithCancel(context.Background())
+	_, cancel := context.WithCancel(t.Context())
 	proc := newProcess(cancel)
 	recorder := &closeRecorder{}
 
@@ -1033,7 +1034,7 @@ func TestConfigureExitNodeUsesAutomaticExitNode(t *testing.T) {
 	client := &fakeLocalClient{prefs: ipn.NewPrefs(), status: &ipnstate.Status{}}
 	node := &fakeTSNode{client: client}
 
-	err := configureExitNode(context.Background(), node, profile.TailscaleConfig{
+	err := configureExitNode(t.Context(), node, profile.TailscaleConfig{
 		AutoExitNode:           true,
 		ExitNodeAllowLANAccess: true,
 	}, nil)
@@ -1063,7 +1064,7 @@ func TestConfigureExitNodeUsesSpecificExitNodeIP(t *testing.T) {
 	client := &fakeLocalClient{prefs: ipn.NewPrefs(), status: &ipnstate.Status{}}
 	node := &fakeTSNode{client: client}
 
-	err := configureExitNode(context.Background(), node, profile.TailscaleConfig{
+	err := configureExitNode(t.Context(), node, profile.TailscaleConfig{
 		ExitNode: "100.64.0.1",
 	}, &ipnstate.Status{})
 	if err != nil {
@@ -1095,7 +1096,7 @@ func TestConfigureExitNodeUsesSpecificExitNodeID(t *testing.T) {
 	client := &fakeLocalClient{prefs: ipn.NewPrefs(), status: status}
 	node := &fakeTSNode{client: client}
 
-	err := configureExitNode(context.Background(), node, profile.TailscaleConfig{
+	err := configureExitNode(t.Context(), node, profile.TailscaleConfig{
 		ExitNode: "stable-exit",
 	}, status)
 	if err != nil {
@@ -1119,7 +1120,7 @@ func TestConfigureExitNodeClearsExistingExitNode(t *testing.T) {
 	client := &fakeLocalClient{prefs: prefs, status: &ipnstate.Status{}}
 	node := &fakeTSNode{client: client}
 
-	err := configureExitNode(context.Background(), node, profile.TailscaleConfig{}, &ipnstate.Status{})
+	err := configureExitNode(t.Context(), node, profile.TailscaleConfig{}, &ipnstate.Status{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1158,7 +1159,7 @@ func TestExitNodesReturnsOnlineTailnetExitNodeOptions(t *testing.T) {
 	proc.setNode(&fakeTSNode{client: &fakeLocalClient{prefs: ipn.NewPrefs(), status: status}})
 	runner.procs[p.ID] = proc
 
-	nodes, err := runner.ExitNodes(context.Background(), p.ID)
+	nodes, err := runner.ExitNodes(t.Context(), p.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1179,7 +1180,7 @@ func TestExitNodesReturnsOnlineTailnetExitNodeOptions(t *testing.T) {
 func TestExitNodesRequiresRunningProfile(t *testing.T) {
 	runner := NewRunner()
 
-	_, err := runner.ExitNodes(context.Background(), "missing")
+	_, err := runner.ExitNodes(t.Context(), "missing")
 	if !errors.Is(err, ErrNotRunning) {
 		t.Fatalf("expected ErrNotRunning, got %v", err)
 	}
@@ -1201,7 +1202,7 @@ func TestUpdateExitNodeAppliesPrefsForRunningProfile(t *testing.T) {
 	p := profile.NewTailscale("tailnet", 18084)
 	runner.procs[p.ID] = proc
 
-	err := runner.UpdateExitNode(context.Background(), p.ID, profile.TailscaleConfig{
+	err := runner.UpdateExitNode(t.Context(), p.ID, profile.TailscaleConfig{
 		ExitNode:               "stable-exit",
 		ExitNodeAllowLANAccess: true,
 	})
@@ -1224,7 +1225,7 @@ func TestUpdateExitNodeAppliesPrefsForRunningProfile(t *testing.T) {
 func TestUpdateExitNodeRequiresRunningProfile(t *testing.T) {
 	runner := NewRunner()
 
-	err := runner.UpdateExitNode(context.Background(), "missing", profile.TailscaleConfig{})
+	err := runner.UpdateExitNode(t.Context(), "missing", profile.TailscaleConfig{})
 	if !errors.Is(err, ErrNotRunning) {
 		t.Fatalf("expected ErrNotRunning, got %v", err)
 	}
@@ -1244,7 +1245,7 @@ func TestLogoutRemovesProfileStateDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = runner.Logout(context.Background(), profileID)
+	err = runner.Logout(t.Context(), profileID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1264,7 +1265,7 @@ func TestLogoutRejectsRunningProfile(t *testing.T) {
 	p := profile.NewTailscale("tailnet", 18084)
 	runner.procs[p.ID] = newProcess(func() {})
 
-	err := runner.Logout(context.Background(), p.ID)
+	err := runner.Logout(t.Context(), p.ID)
 	if !errors.Is(err, ErrAlreadyConnected) {
 		t.Fatalf("expected ErrAlreadyConnected, got %v", err)
 	}
@@ -1274,7 +1275,7 @@ func TestLogoutRejectsUnsafeProfileID(t *testing.T) {
 	runner := NewRunner()
 	runner.stateDir = t.TempDir()
 
-	err := runner.Logout(context.Background(), "../outside")
+	err := runner.Logout(t.Context(), "../outside")
 	if !errors.Is(err, ErrInvalidProfileID) {
 		t.Fatalf("expected ErrInvalidProfileID, got %v", err)
 	}
@@ -1310,7 +1311,7 @@ func TestRunSocks5PreservesHostnameDestination(t *testing.T) {
 			return client, nil
 		},
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	errCh := make(chan error, 1)
 	go func() {
@@ -1757,7 +1758,7 @@ func (c *closeNotifyConn) Close() error {
 // asserts the datagram was relayed through node.Dial with network "udp".
 func TestRunSocks5RoutesUDPAssociateThroughNode(t *testing.T) {
 	runner := NewRunner()
-	bg := context.Background()
+	bg := t.Context()
 	var lc net.ListenConfig
 	tcpListener, err := lc.Listen(bg, "tcp", "127.0.0.1:0")
 	if err != nil {
@@ -2610,7 +2611,7 @@ func TestStartSocks5UDPAssociateEmitsProfileTaggedEventLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		stopCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
 		_ = runner.StopAllAndWait(stopCtx)
 	}()

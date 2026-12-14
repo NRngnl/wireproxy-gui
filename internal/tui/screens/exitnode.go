@@ -2,8 +2,6 @@ package screens
 
 import (
 	"context"
-	"fmt"
-	"io"
 	"strings"
 
 	"charm.land/bubbles/v2/list"
@@ -37,45 +35,12 @@ func (i ExitNodeItem) Title() string {
 
 // Description returns the node's tailnet IPs joined for display.
 func (i ExitNodeItem) Description() string {
-	desc := ""
-	var descSb40 strings.Builder
-	for idx, ip := range i.Node.TailscaleIPs {
-		if idx > 0 {
-			descSb40.WriteString(", ")
-		}
-		descSb40.WriteString(ip)
-	}
-	desc += descSb40.String()
-	return desc
+	return strings.Join(i.Node.TailscaleIPs, ", ")
 }
 
 // ID returns the exit node ID.
 func (i ExitNodeItem) ID() string {
 	return i.Node.ID
-}
-
-type exitNodeDelegate struct{}
-
-func (d exitNodeDelegate) Height() int                         { return 2 }
-func (d exitNodeDelegate) Spacing() int                        { return 1 }
-func (d exitNodeDelegate) Update(tea.Msg, *list.Model) tea.Cmd { return nil }
-
-func (d exitNodeDelegate) Render(w io.Writer, m list.Model, index int, listItem list.Item) {
-	item, ok := listItem.(ExitNodeItem)
-	if !ok {
-		return
-	}
-
-	title := item.Title()
-	desc := styleNormalDesc.Render(item.Description())
-
-	if index == m.Index() {
-		title = styleSelected.Render("> " + title)
-	} else {
-		title = styleNormalTitle.Render(title)
-	}
-
-	fmt.Fprintf(w, "%s\n%s", title, desc)
 }
 
 // ExitNodePicker wraps a bubbles/list.Model of exit nodes, plus a Loading
@@ -89,11 +54,7 @@ type ExitNodePicker struct {
 // NewExitNodePicker constructs an empty picker sized to width/height. Call
 // SetExitNodes once results arrive.
 func NewExitNodePicker(width, height int) *ExitNodePicker {
-	l := list.New(nil, exitNodeDelegate{}, width, height)
-	l.Title = "Exit nodes"
-	l.SetShowHelp(false)
-	l.SetShowStatusBar(false)
-	return &ExitNodePicker{List: l}
+	return &ExitNodePicker{List: newItemList("Exit nodes", nil, width, height)}
 }
 
 // SetExitNodes replaces the picker's items with the given exit nodes and
@@ -131,8 +92,6 @@ func (p *ExitNodePicker) View() string {
 	return p.List.View()
 }
 
-// exitNodeSource is the minimal Application surface LoadExitNodesCmd needs;
-// internal/application.Service satisfies it via its ExitNodes method.
 type exitNodeSource interface {
 	ExitNodes(context.Context, string) ([]connection.ExitNode, error)
 }

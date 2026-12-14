@@ -5,7 +5,6 @@ package screens
 import (
 	"fmt"
 	"io"
-	"strings"
 
 	"charm.land/bubbles/v2/list"
 	tea "charm.land/bubbletea/v2"
@@ -15,7 +14,6 @@ import (
 	"github.com/NRngnl/wireproxy-gui/internal/profile"
 )
 
-// Status colors mirror the tray icon hex values in internal/ui/app.go.
 var (
 	colorConnected    = lipgloss.Color("#34c759")
 	colorDisconnected = lipgloss.Color("#8e8e93")
@@ -36,7 +34,7 @@ var (
 
 // StatusGlyph returns the status glyph and rendering style for a profile's
 // application.Status, matching the color vocabulary used by the tray icons
-// in internal/ui/app.go: green connected/running, gray
+// in internal/ui/tray.go: green connected/running, gray
 // disconnected/stopped, amber connecting/starting/disconnecting/stopping,
 // red error.
 func StatusGlyph(status application.Status) (string, lipgloss.Style) {
@@ -83,16 +81,19 @@ func (i ProfileItem) ID() string {
 	return i.Profile.ID
 }
 
-// listDelegate renders ProfileItem values in the bubbles/list widget.
-type listDelegate struct{}
+type titledItem interface {
+	Title() string
+	Description() string
+}
 
-func (d listDelegate) Height() int                         { return 2 }
-func (d listDelegate) Spacing() int                        { return 1 }
-func (d listDelegate) Update(tea.Msg, *list.Model) tea.Cmd { return nil }
+type itemDelegate struct{}
 
-// Render implements list.ItemDelegate.
-func (d listDelegate) Render(w io.Writer, m list.Model, index int, listItem list.Item) {
-	item, ok := listItem.(ProfileItem)
+func (itemDelegate) Height() int                         { return 2 }
+func (itemDelegate) Spacing() int                        { return 1 }
+func (itemDelegate) Update(tea.Msg, *list.Model) tea.Cmd { return nil }
+
+func (itemDelegate) Render(w io.Writer, m list.Model, index int, listItem list.Item) {
+	item, ok := listItem.(titledItem)
 	if !ok {
 		return
 	}
@@ -101,12 +102,20 @@ func (d listDelegate) Render(w io.Writer, m list.Model, index int, listItem list
 	desc := styleNormalDesc.Render(item.Description())
 
 	if index == m.Index() {
-		title = styleSelected.Render("> " + strings.TrimPrefix(title, " "))
+		title = styleSelected.Render("> " + title)
 	} else {
 		title = styleNormalTitle.Render(title)
 	}
 
 	fmt.Fprintf(w, "%s\n%s", title, desc)
+}
+
+func newItemList(title string, items []list.Item, width, height int) list.Model {
+	l := list.New(items, itemDelegate{}, width, height)
+	l.Title = title
+	l.SetShowHelp(false)
+	l.SetShowStatusBar(false)
+	return l
 }
 
 // NewList constructs a bubbles/list.Model configured for the profile
@@ -116,10 +125,5 @@ func NewList(profiles []profile.Profile, statusOf func(string) application.Statu
 	for _, item := range profiles {
 		items = append(items, ProfileItem{Profile: item, Status: statusOf(item.ID)})
 	}
-
-	l := list.New(items, listDelegate{}, width, height)
-	l.Title = "Profiles"
-	l.SetShowHelp(false)
-	l.SetShowStatusBar(false)
-	return l
+	return newItemList("Profiles", items, width, height)
 }

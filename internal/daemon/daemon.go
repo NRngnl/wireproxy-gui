@@ -13,7 +13,6 @@ import (
 	"github.com/NRngnl/wireproxy-gui/internal/profile"
 )
 
-// defaultShutdownTimeout is used when Options.ShutdownTimeout is zero.
 const defaultShutdownTimeout = 10 * time.Second
 
 // Application is the narrow port the daemon needs from the application
@@ -59,10 +58,6 @@ func Run(ctx context.Context, core Application, loadErr error, logger *slog.Logg
 		shutdownTimeout = defaultShutdownTimeout
 	}
 
-	// signal.NotifyContext fires once and then stops relaying further
-	// signals, so it is used only for the terminating signals. SIGHUP is
-	// handled by a separate persistent channel below since it must keep
-	// triggering reload notifications for the lifetime of the process.
 	signalCtx, stopSignals := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
 	defer stopSignals()
 
@@ -103,7 +98,7 @@ func Run(ctx context.Context, core Application, loadErr error, logger *slog.Logg
 				logger.Info("reload: auto-connect complete")
 			}
 		case <-signalCtx.Done():
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+			shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
 			err := core.Shutdown(shutdownCtx)
 			cancel()
 			if err != nil {

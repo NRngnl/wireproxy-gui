@@ -4,30 +4,14 @@ package socksconn
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
-	"fmt"
-	"io"
-	"math"
 	"net"
-	"net/netip"
 	"os"
-	"strconv"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
-	socks5 "github.com/things-go/go-socks5"
-	"github.com/things-go/go-socks5/statute"
-	"gvisor.dev/gvisor/pkg/tcpip"
-	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
-	"gvisor.dev/gvisor/pkg/waiter"
-)
-
-var (
-	errLocalAddrNotTCP = errors.New("local address is not TCP")
-	errGvisorUDPRead   = errors.New("gvisor udp read")
+	"github.com/things-go/go-socks5/bufferpool"
 )
 
 const (
@@ -55,13 +39,38 @@ const (
 	// assured (Linux conntrack 120 s, versus 30 s unreplied).
 	keepAlivePeriod = 30 * time.Second
 
-	drainListenerShards   = 16
-	maxUDPAssocTargets    = 4096
-	maxUDPPendingPackets  = 16
-	maxUDPPendingBytes    = 64 * 1024
-	maxGvisorUDPBurst     = 64
-	fastDialFailThreshold = 5 * time.Millisecond
+	drainListenerShards = 16
 )
+
+type socksBufferPool struct {
+	pool sync.Pool
+}
+
+var (
+	_ bufferpool.BufPool = (*socksBufferPool)(nil)
+
+	sharedBufferPool = &socksBufferPool{
+		pool: sync.Pool{
+			New: func() any { return new([BufferSize]byte) },
+		},
+	}
+)
+
+func (p *socksBufferPool) Get() []byte {
+	return p.pool.Get().(*[BufferSize]byte)[:0]
+}
+
+func (p *socksBufferPool) Put(b []byte) {
+	if cap(b) != BufferSize {
+		return
+	}
+	p.pool.Put((*[BufferSize]byte)(b[:BufferSize]))
+}
+
+// BufferPool returns the process-wide shared SOCKS5 copy buffer pool.
+func BufferPool() bufferpool.BufPool {
+	return sharedBufferPool
+}
 
 // Timeouts configures dial, idle, and half-close drain bounds for SOCKS5 and
 // port-forward relays. Zero values fall back to package defaults.
@@ -293,6 +302,13 @@ func (d *idleDeadline) retryReadDeadline(conn net.Conn) (bool, error) {
 	return true, nil
 }
 
+func (d *idleDeadline) shouldRetryRead(conn net.Conn, err error) (bool, error) {
+	if !IsTimeoutError(err) {
+		return false, nil
+	}
+	return d.retryReadDeadline(conn)
+}
+
 func (d *idleDeadline) beforeWrite(conn net.Conn) (int64, error) {
 	st := d.state.Load()
 	if st&(idleFlagClosed|idleFlagDisabled) != 0 {
@@ -304,7 +320,7 @@ func (d *idleDeadline) beforeWrite(conn net.Conn) (int64, error) {
 		if dd == 0 || (wd != 0 && dd >= wd) {
 			return 0, nil
 		}
-		return 0, d.beforeWriteDrainSlow(conn)
+		return 0, d.beforeWriteSlow(conn, 0)
 	}
 	nowNs := d.elapsedNs()
 	d.recordActivity(nowNs)
@@ -313,27 +329,6 @@ func (d *idleDeadline) beforeWrite(conn net.Conn) (int64, error) {
 		return nowNs, nil
 	}
 	return nowNs, d.beforeWriteSlow(conn, nowNs)
-}
-
-func (d *idleDeadline) beforeWriteDrainSlow(conn net.Conn) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	st := d.state.Load()
-	if st&(idleFlagClosed|idleFlagDisabled) != 0 || st&idleFlagHalfClosed == 0 {
-		return nil
-	}
-	dd := d.drainDeadlineNs.Load()
-	wd := d.writeDeadlineNs.Load()
-	if dd == 0 || (wd != 0 && dd >= wd) {
-		return nil
-	}
-
-	err := conn.SetWriteDeadline(d.timeAt(dd))
-	if err != nil {
-		return err
-	}
-	d.writeDeadlineNs.Store(dd)
-	return nil
 }
 
 func (d *idleDeadline) beforeWriteSlow(conn net.Conn, nowNs int64) error {
@@ -355,6 +350,9 @@ func (d *idleDeadline) beforeWriteSlow(conn net.Conn, nowNs int64) error {
 			return err
 		}
 		d.writeDeadlineNs.Store(dd)
+		return nil
+	}
+	if nowNs == 0 {
 		return nil
 	}
 	next := nowNs + d.timeoutNs
@@ -434,16 +432,10 @@ func (d *idleDeadline) enterDrain(conn net.Conn, drainTimeout time.Duration) err
 		return nil
 	}
 	ddNs := d.elapsedNs() + int64(drainTimeout)
-	if st&idleFlagDisabled == 0 {
-		if last := d.lastActivityNs.Load(); last != 0 {
-			if idleLimit := last + d.timeoutNs; idleLimit < ddNs {
-				ddNs = idleLimit
-			}
-		} else if rd := d.readDeadlineNs.Load(); rd != 0 && rd < ddNs {
-			ddNs = rd
-		}
-	} else if rd := d.readDeadlineNs.Load(); rd != 0 && rd < ddNs {
-		ddNs = rd
+	if last := d.lastActivityNs.Load(); st&idleFlagDisabled == 0 && last != 0 {
+		ddNs = min(ddNs, last+d.timeoutNs)
+	} else if rd := d.readDeadlineNs.Load(); rd != 0 {
+		ddNs = min(ddNs, rd)
 	}
 
 	err := conn.SetDeadline(d.timeAt(ddNs))
@@ -495,14 +487,12 @@ func readWithIdle(conn net.Conn, idle *idleDeadline, b []byte) (int, error) {
 			idle.recordActivity(idle.elapsedNs())
 			return n, readErr
 		}
-		if isTimeoutError(readErr) {
-			retry, retryErr := idle.retryReadDeadline(conn)
-			if retryErr != nil {
-				return 0, retryErr
-			}
-			if retry {
-				continue
-			}
+		retry, retryErr := idle.shouldRetryRead(conn, readErr)
+		if retryErr != nil {
+			return 0, retryErr
+		}
+		if retry {
+			continue
 		}
 		return n, readErr
 	}
@@ -528,7 +518,7 @@ func writeWithIdle(conn net.Conn, idle *idleDeadline, b []byte) (int, error) {
 			startNs = idle.elapsedNs()
 			idle.recordActivity(startNs)
 		}
-		if isTimeoutError(writeErr) {
+		if IsTimeoutError(writeErr) {
 			retry, retryErr := idle.retryWriteDeadline(conn, startNs)
 			if retryErr != nil {
 				return total, retryErr
@@ -671,20 +661,27 @@ func (c *UDPConn) Read(b []byte) (int, error) {
 			c.idle.recordActivity(c.idle.elapsedNs())
 			return n, readErr
 		}
-		nowNs := c.idle.elapsedNs()
-		if deadlineNs != 0 && nowNs >= deadlineNs && isTimeoutError(readErr) {
-			retry, retryErr := c.idle.retryReadDeadline(c.Conn)
-			if retryErr != nil {
-				return 0, retryErr
-			}
-			if retry {
-				deadlineNs = c.idle.readDeadlineNs.Load()
-				continue
-			}
-			return 0, normalizeUDPIdleTimeout(readErr)
+		retry, err := c.handleReadTimeout(deadlineNs, readErr)
+		if retry {
+			deadlineNs = c.idle.readDeadlineNs.Load()
+			continue
 		}
-		return n, readErr
+		return n, err
 	}
+}
+
+func (c *UDPConn) handleReadTimeout(deadlineNs int64, readErr error) (bool, error) {
+	if deadlineNs != 0 && c.idle.elapsedNs() >= deadlineNs && IsTimeoutError(readErr) {
+		retry, retryErr := c.idle.retryReadDeadline(c.Conn)
+		if retryErr != nil {
+			return false, retryErr
+		}
+		if retry {
+			return true, nil
+		}
+		return false, normalizeUDPIdleTimeout(readErr)
+	}
+	return false, readErr
 }
 
 type idleTimeoutError struct {
@@ -703,7 +700,8 @@ func (e idleTimeoutError) Is(target error) bool {
 	return target == os.ErrDeadlineExceeded
 }
 
-func isTimeoutError(err error) bool {
+// IsTimeoutError reports whether err indicates a deadline or network timeout.
+func IsTimeoutError(err error) bool {
 	if errors.Is(err, os.ErrDeadlineExceeded) {
 		return true
 	}
@@ -823,695 +821,6 @@ func (l *drainListener) Close() error {
 		_ = c.Close()
 	}
 	return err
-}
-
-type udpAssocKey struct {
-	src     netip.AddrPort
-	dst     netip.AddrPort
-	dstFQDN string
-	dstPort uint16
-}
-
-func (k udpAssocKey) dstAddrString() string {
-	if k.dstFQDN != "" {
-		return net.JoinHostPort(k.dstFQDN, strconv.Itoa(int(k.dstPort)))
-	}
-	return k.dst.String()
-}
-
-type udpAssocTarget struct {
-	ready        atomic.Bool
-	conn         net.Conn
-	pending      [][]byte
-	pendingBytes int
-	headerCopy   []byte
-	isRedial     bool
-}
-
-var udpBufferPool = sync.Pool{
-	New: func() any {
-		buf := make([]byte, UDPBufferSize)
-		return &buf
-	},
-}
-
-type udpBindConn interface {
-	ReadFromUDP(b []byte) (int, *net.UDPAddr, error)
-	WriteTo(b []byte, addr net.Addr) (int, error)
-	LocalAddr() net.Addr
-	Close() error
-}
-
-func defaultListenUDP(laddr *net.UDPAddr) (udpBindConn, error) {
-	return net.ListenUDP("udp", laddr)
-}
-
-func parseSOCKS5UDP(b []byte) (netip.AddrPort, string, uint16, []byte, []byte, bool) {
-	if len(b) < 5 {
-		return netip.AddrPort{}, "", 0, nil, nil, false
-	}
-	switch b[3] {
-	case statute.ATYPIPv4:
-		const headLen = 4 + net.IPv4len + 2
-		if len(b) < headLen {
-			return netip.AddrPort{}, "", 0, nil, nil, false
-		}
-		addr := netip.AddrFrom4([4]byte(b[4:8]))
-		port := binary.BigEndian.Uint16(b[8:10])
-		return netip.AddrPortFrom(addr, port), "", 0, b[:headLen], b[headLen:], true
-	case statute.ATYPIPv6:
-		const headLen = 4 + net.IPv6len + 2
-		if len(b) < headLen {
-			return netip.AddrPort{}, "", 0, nil, nil, false
-		}
-		addr := netip.AddrFrom16([16]byte(b[4:20]))
-		port := binary.BigEndian.Uint16(b[20:22])
-		return netip.AddrPortFrom(addr, port), "", 0, b[:headLen], b[headLen:], true
-	case statute.ATYPDomain:
-		addrLen := int(b[4])
-		headLen := 5 + addrLen + 2
-		if len(b) < headLen {
-			return netip.AddrPort{}, "", 0, nil, nil, false
-		}
-		port := binary.BigEndian.Uint16(b[5+addrLen : headLen])
-		return netip.AddrPort{}, string(b[5 : 5+addrLen]), port, b[:headLen], b[headLen:], true
-	default:
-		return netip.AddrPort{}, "", 0, nil, nil, false
-	}
-}
-
-func copySOCKS5UDPHeader(hdr []byte) []byte {
-	cp := make([]byte, len(hdr))
-	copy(cp, hdr)
-	cp[0] = 0
-	cp[1] = 0
-	return cp
-}
-
-func normalizeAddrPort(ap netip.AddrPort) netip.AddrPort {
-	if ap.Addr().Is4In6() {
-		return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
-	}
-	return ap
-}
-
-func gvisorUDPTarget(conn net.Conn) (tcpip.Endpoint, *waiter.Queue, *UDPConn, bool) {
-	if uc, ok := conn.(*UDPConn); ok {
-		if _, isGvisor := unwrapConn(uc.Conn).(*gonet.UDPConn); !isGvisor {
-			return nil, nil, nil, false
-		}
-		ep, wq, epOK := GvisorEndpoint(uc.Conn)
-		if !epOK {
-			return nil, nil, nil, false
-		}
-		return ep, wq, uc, true
-	}
-	if _, isGvisor := unwrapConn(conn).(*gonet.UDPConn); !isGvisor {
-		return nil, nil, nil, false
-	}
-	ep, wq, epOK := GvisorEndpoint(conn)
-	if !epOK {
-		return nil, nil, nil, false
-	}
-	return ep, wq, nil, true
-}
-
-func osUDPTarget(conn net.Conn) (syscall.RawConn, *UDPConn, bool) {
-	if uc, ok := conn.(*UDPConn); ok {
-		rawUDP, isUDP := uc.Conn.(*net.UDPConn)
-		if !isUDP {
-			return nil, nil, false
-		}
-		raw, err := rawUDP.SyscallConn()
-		if err != nil {
-			return nil, nil, false
-		}
-		return raw, uc, true
-	}
-	rawUDP, isUDP := conn.(*net.UDPConn)
-	if !isUDP {
-		return nil, nil, false
-	}
-	raw, err := rawUDP.SyscallConn()
-	if err != nil {
-		return nil, nil, false
-	}
-	return raw, nil, true
-}
-
-func readGvisorUDPReplies(
-	ep tcpip.Endpoint,
-	wq *waiter.Queue,
-	udpConn *UDPConn,
-	headerCopy []byte,
-	writeReply func([]byte) bool,
-	onReadErr func(error),
-) {
-	const events = waiter.ReadableEvents | waiter.EventErr | waiter.EventHUp
-	waitEntry, notifyCh := waiter.NewChannelEntry(events)
-	wq.EventRegister(&waitEntry)
-	defer wq.EventUnregister(&waitEntry)
-
-	if udpConn != nil {
-		udpConn.idle.setWakeCh(notifyCh)
-		defer udpConn.idle.setWakeCh(nil)
-		udpConn.idle.ensureActivity()
-	}
-
-	hdrLen := len(headerCopy)
-	var (
-		w         tcpip.SliceWriter
-		timer     *time.Timer
-		timeoutCh <-chan time.Time
-	)
-	defer func() {
-		if timer != nil {
-			timer.Stop()
-		}
-	}()
-
-	for {
-		if udpConn != nil && udpConn.idle.readStopped() {
-			onReadErr(os.ErrDeadlineExceeded)
-			return
-		}
-		if ep.Readiness(events) == 0 {
-			if udpConn != nil {
-				remaining, hasDeadline := udpConn.idle.nextReadWait()
-				if hasDeadline {
-					if remaining <= 0 {
-						onReadErr(os.ErrDeadlineExceeded)
-						return
-					}
-					if timer == nil {
-						timer = time.NewTimer(remaining)
-					} else {
-						timer.Reset(remaining)
-					}
-					timeoutCh = timer.C
-				} else {
-					if timer != nil {
-						timer.Stop()
-					}
-					timeoutCh = nil
-				}
-			}
-			select {
-			case <-notifyCh:
-			case <-timeoutCh:
-			}
-			continue
-		}
-
-		bufPtr := udpBufferPool.Get().(*[]byte)
-		replyBuf := *bufPtr
-		copy(replyBuf[:hdrLen], headerCopy)
-		done := false
-		for range maxGvisorUDPBurst {
-			w = replyBuf[hdrLen:]
-			res, terr := ep.Read(&w, tcpip.ReadOptions{})
-			if terr != nil {
-				if _, ok := terr.(*tcpip.ErrWouldBlock); ok {
-					break
-				}
-				if _, ok := terr.(*tcpip.ErrClosedForReceive); ok {
-					onReadErr(io.EOF)
-				} else {
-					onReadErr(fmt.Errorf("%w: %s", errGvisorUDPRead, terr.String()))
-				}
-				done = true
-				break
-			}
-			if udpConn != nil {
-				udpConn.idle.recordActivity(udpConn.idle.elapsedNs())
-			}
-			if !writeReply(replyBuf[:hdrLen+res.Count]) {
-				done = true
-				break
-			}
-		}
-		udpBufferPool.Put(bufPtr)
-		if done {
-			return
-		}
-	}
-}
-
-func readFallbackUDPReplies(
-	conn net.Conn,
-	headerCopy []byte,
-	writeReply func([]byte) bool,
-	onReadErr func(error),
-) {
-	bufPtr := udpBufferPool.Get().(*[]byte)
-	defer udpBufferPool.Put(bufPtr)
-	replyBuf := *bufPtr
-	hdrLen := len(headerCopy)
-	copy(replyBuf[:hdrLen], headerCopy)
-
-	for {
-		rn, readErr := conn.Read(replyBuf[hdrLen:])
-		if rn > 0 || readErr == nil {
-			if !writeReply(replyBuf[:hdrLen+rn]) {
-				return
-			}
-		}
-		if readErr != nil {
-			onReadErr(readErr)
-			return
-		}
-	}
-}
-
-// AssociateHandler handles SOCKS5 UDP ASSOCIATE requests with full-size UDP
-// buffers, isolated per-destination expiration and failure recovery, and
-// lifecycle cancellation tied to parentCtx. When onError is non-nil, terminal
-// per-packet relay failures and unexpected read errors are reported with
-// rate-limited, allowlisted reasons.
-func AssociateHandler(
-	parentCtx context.Context,
-	dial func(context.Context, string, string) (net.Conn, error),
-	onError func(error),
-) func(context.Context, io.Writer, *socks5.Request) error {
-	return associateHandler(parentCtx, dial, onError, defaultListenUDP, defaultUDPErrorInterval)
-}
-
-func associateHandler(
-	parentCtx context.Context,
-	dial func(context.Context, string, string) (net.Conn, error),
-	onError func(error),
-	listenUDP func(*net.UDPAddr) (udpBindConn, error),
-	errorInterval time.Duration,
-) func(context.Context, io.Writer, *socks5.Request) error {
-	if parentCtx == nil {
-		parentCtx = context.Background()
-	}
-	if listenUDP == nil {
-		listenUDP = defaultListenUDP
-	}
-	return func(_ context.Context, writer io.Writer, request *socks5.Request) error {
-		err := parentCtx.Err()
-		if err != nil {
-			return err
-		}
-		tcpAddr, ok := request.LocalAddr.(*net.TCPAddr)
-		if !ok {
-			_ = socks5.SendReply(writer, statute.RepServerFailure, nil)
-			return fmt.Errorf("%w: %T", errLocalAddrNotTCP, request.LocalAddr)
-		}
-
-		bindLn, err := listenUDP(&net.UDPAddr{IP: tcpAddr.IP, Port: 0})
-		if err != nil {
-			_ = socks5.SendReply(writer, statute.RepServerFailure, nil)
-			return err
-		}
-		if pc, pcOK := bindLn.(net.PacketConn); pcOK {
-			TuneUDPConn(pc)
-		}
-
-		err = socks5.SendReply(writer, statute.RepSuccess, bindLn.LocalAddr())
-		if err != nil {
-			_ = bindLn.Close()
-			return err
-		}
-
-		rawBindUDP, isRawBindUDP := bindLn.(*net.UDPConn)
-
-		var allowedSrcIP netip.Addr
-		var allowedSrcPort uint16
-		if request.DestAddr != nil {
-			if len(request.DestAddr.IP) > 0 && !request.DestAddr.IP.IsUnspecified() {
-				if ip, ipOK := netip.AddrFromSlice(request.DestAddr.IP); ipOK {
-					allowedSrcIP = ip.Unmap()
-				}
-			}
-			if request.DestAddr.Port > 0 && request.DestAddr.Port <= math.MaxUint16 {
-				allowedSrcPort = uint16(request.DestAddr.Port)
-			}
-		}
-
-		assocCtx, assocCancel := context.WithCancel(parentCtx)
-		var (
-			mu        sync.RWMutex
-			closed    atomic.Bool
-			targets   = map[udpAssocKey]*udpAssocTarget{}
-			closeOnce sync.Once
-		)
-		closeAll := func() {
-			closeOnce.Do(func() {
-				closed.Store(true)
-				assocCancel()
-				mu.Lock()
-				conns := make([]net.Conn, 0, len(targets))
-				for key, target := range targets {
-					if target.conn != nil {
-						conns = append(conns, target.conn)
-					}
-					delete(targets, key)
-				}
-				mu.Unlock()
-
-				_ = bindLn.Close()
-				for _, conn := range conns {
-					_ = conn.Close()
-				}
-			})
-		}
-		isClosed := func() bool {
-			return closed.Load() || parentCtx.Err() != nil
-		}
-
-		reporter := newUDPErrorReporter(errorInterval, onError)
-		var wg sync.WaitGroup
-		stopAfter := context.AfterFunc(parentCtx, closeAll)
-		defer stopAfter()
-		defer reporter.close()
-		defer wg.Wait()
-		defer closeAll()
-
-		err = parentCtx.Err()
-		if err != nil {
-			return err
-		}
-
-		removeTarget := func(key udpAssocKey, target *udpAssocTarget) {
-			mu.Lock()
-			if targets[key] == target {
-				delete(targets, key)
-			}
-			conn := target.conn
-			mu.Unlock()
-			if conn != nil {
-				_ = conn.Close()
-			}
-		}
-
-		runTarget := func(key udpAssocKey, target *udpAssocTarget, srcAddrPort netip.AddrPort, srcAddr *net.UDPAddr) {
-			defer wg.Done()
-
-			dstAddr := key.dstAddrString()
-			var conn net.Conn
-
-		dialLoop:
-			for {
-				dialStart := time.Now()
-				dialed, dialErr := dial(assocCtx, "udp", dstAddr)
-				if dialErr != nil {
-					if isClosed() {
-						removeTarget(key, target)
-						return
-					}
-					op := udpOpDial
-					if target.isRedial {
-						op = udpOpRedial
-					}
-					mu.Lock()
-					if closed.Load() || targets[key] != target {
-						mu.Unlock()
-						return
-					}
-					if len(target.pending) > 1 && time.Since(dialStart) < fastDialFailThreshold {
-						dropped := target.pending[0]
-						target.pending = target.pending[1:]
-						target.pendingBytes -= len(dropped)
-						mu.Unlock()
-						reporter.report(op, dialErr)
-						continue dialLoop
-					}
-					dropCount := max(len(target.pending), 1)
-					target.pending = nil
-					target.pendingBytes = 0
-					delete(targets, key)
-					mu.Unlock()
-					for range dropCount {
-						reporter.report(op, dialErr)
-					}
-					return
-				}
-
-				mu.Lock()
-				if closed.Load() || targets[key] != target {
-					mu.Unlock()
-					_ = dialed.Close()
-					return
-				}
-				target.conn = dialed
-				conn = dialed
-				mu.Unlock()
-
-				for {
-					mu.Lock()
-					if closed.Load() || targets[key] != target {
-						mu.Unlock()
-						_ = conn.Close()
-						return
-					}
-					if len(target.pending) == 0 {
-						target.ready.Store(true)
-						mu.Unlock()
-						break dialLoop
-					}
-					batch := target.pending
-					target.pending = nil
-					target.pendingBytes = 0
-					mu.Unlock()
-
-					for i, pkt := range batch {
-						_, writeErr := conn.Write(pkt)
-						if writeErr == nil {
-							continue
-						}
-						if !target.isRedial && errors.Is(writeErr, net.ErrClosed) && !isClosed() {
-							mu.Lock()
-							if closed.Load() || targets[key] != target {
-								mu.Unlock()
-								_ = conn.Close()
-								return
-							}
-							target.conn = nil
-							target.isRedial = true
-							rem := batch[i:]
-							combined := make([][]byte, 0, len(rem)+len(target.pending))
-							combined = append(combined, rem...)
-							combined = append(combined, target.pending...)
-							totalBytes := 0
-							for _, p := range combined {
-								totalBytes += len(p)
-							}
-							target.pending = combined
-							target.pendingBytes = totalBytes
-							mu.Unlock()
-							_ = conn.Close()
-							continue dialLoop
-						}
-						op := udpOpWrite
-						if target.isRedial {
-							op = udpOpRetryWrite
-						}
-						removeTarget(key, target)
-						if !isClosed() {
-							reporter.report(op, writeErr)
-						}
-						return
-					}
-				}
-			}
-
-			defer removeTarget(key, target)
-
-			if len(target.headerCopy) >= UDPBufferSize {
-				return
-			}
-
-			writeReply := func(pkt []byte) bool {
-				var writeErr error
-				if isRawBindUDP {
-					_, writeErr = rawBindUDP.WriteToUDPAddrPort(pkt, srcAddrPort)
-				} else {
-					_, writeErr = bindLn.WriteTo(pkt, srcAddr)
-				}
-				if writeErr != nil {
-					if isClosed() {
-						return false
-					}
-					reporter.report(udpOpReplyWrite, writeErr)
-					if errors.Is(writeErr, net.ErrClosed) {
-						return false
-					}
-				}
-				return true
-			}
-
-			onReadErr := func(readErr error) {
-				if !isClosed() &&
-					!errors.Is(readErr, os.ErrDeadlineExceeded) &&
-					!errors.Is(readErr, io.EOF) &&
-					!errors.Is(readErr, net.ErrClosed) {
-					reporter.report(udpOpTargetRead, readErr)
-				}
-			}
-
-			if ep, wq, udpConn, gvisorOK := gvisorUDPTarget(conn); gvisorOK {
-				readGvisorUDPReplies(ep, wq, udpConn, target.headerCopy, writeReply, onReadErr)
-				return
-			}
-			if rawConn, udpConn, osOK := osUDPTarget(conn); osOK {
-				readOSUDPReplies(rawConn, conn, udpConn, target.headerCopy, writeReply, onReadErr)
-				return
-			}
-			readFallbackUDPReplies(conn, target.headerCopy, writeReply, onReadErr)
-		}
-
-		enqueueOrStartTarget := func(
-			key udpAssocKey,
-			srcAddrPort netip.AddrPort,
-			srcAddr *net.UDPAddr,
-			hdr []byte,
-			data []byte,
-			isRedial bool,
-		) *udpAssocTarget {
-			mu.Lock()
-			if closed.Load() {
-				mu.Unlock()
-				return nil
-			}
-			if existing := targets[key]; existing != nil {
-				if existing.ready.Load() {
-					mu.Unlock()
-					return existing
-				}
-				if len(existing.pending) < maxUDPPendingPackets && existing.pendingBytes+len(data) <= maxUDPPendingBytes {
-					pktCopy := append([]byte(nil), data...)
-					existing.pending = append(existing.pending, pktCopy)
-					existing.pendingBytes += len(pktCopy)
-				}
-				mu.Unlock()
-				return nil
-			}
-			if len(targets) >= maxUDPAssocTargets {
-				mu.Unlock()
-				return nil
-			}
-
-			pktCopy := append([]byte(nil), data...)
-			target := &udpAssocTarget{
-				pending:      [][]byte{pktCopy},
-				pendingBytes: len(pktCopy),
-				headerCopy:   copySOCKS5UDPHeader(hdr),
-				isRedial:     isRedial,
-			}
-			targets[key] = target
-			wg.Add(1)
-			mu.Unlock()
-
-			go runTarget(key, target, srcAddrPort, srcAddr)
-			return nil
-		}
-
-		wg.Go(func() {
-			defer closeAll()
-
-			bufPtr := udpBufferPool.Get().(*[]byte)
-			defer udpBufferPool.Put(bufPtr)
-			buf := *bufPtr
-
-			for {
-				var (
-					n           int
-					srcAddrPort netip.AddrPort
-					srcAddr     *net.UDPAddr
-					readErr     error
-				)
-				if isRawBindUDP {
-					n, srcAddrPort, readErr = rawBindUDP.ReadFromUDPAddrPort(buf)
-					if readErr == nil {
-						srcAddrPort = normalizeAddrPort(srcAddrPort)
-					}
-				} else {
-					n, srcAddr, readErr = bindLn.ReadFromUDP(buf)
-					if readErr == nil && srcAddr != nil {
-						srcAddrPort = normalizeAddrPort(srcAddr.AddrPort())
-					}
-				}
-				if readErr != nil {
-					if isClosed() {
-						return
-					}
-					reporter.report(udpOpClientRead, readErr)
-					if errors.Is(readErr, io.EOF) || errors.Is(readErr, net.ErrClosed) {
-						return
-					}
-					continue
-				}
-
-				dstAP, dstFQDN, dstPort, hdr, data, parsed := parseSOCKS5UDP(buf[:n])
-				if !parsed {
-					continue
-				}
-
-				if allowedSrcIP.IsValid() && srcAddrPort.Addr() != allowedSrcIP {
-					continue
-				}
-				if allowedSrcPort != 0 && srcAddrPort.Port() != allowedSrcPort {
-					continue
-				}
-
-				key := udpAssocKey{
-					src:     srcAddrPort,
-					dst:     dstAP,
-					dstFQDN: dstFQDN,
-					dstPort: dstPort,
-				}
-
-				mu.RLock()
-				target := targets[key]
-				mu.RUnlock()
-
-				if target == nil || !target.ready.Load() {
-					target = enqueueOrStartTarget(key, srcAddrPort, srcAddr, hdr, data, false)
-					if target == nil {
-						continue
-					}
-				}
-
-				_, writeErr := target.conn.Write(data)
-				if writeErr != nil {
-					removeTarget(key, target)
-					if !errors.Is(writeErr, net.ErrClosed) {
-						if !isClosed() {
-							reporter.report(udpOpWrite, writeErr)
-						}
-						continue
-					}
-					if isClosed() {
-						continue
-					}
-					redialed := enqueueOrStartTarget(key, srcAddrPort, srcAddr, hdr, data, true)
-					if redialed != nil {
-						_, retryWriteErr := redialed.conn.Write(data)
-						if retryWriteErr != nil {
-							removeTarget(key, redialed)
-							if !isClosed() {
-								reporter.report(udpOpRetryWrite, retryWriteErr)
-							}
-						}
-					}
-				}
-			}
-		})
-
-		ctrlBuf := make([]byte, 256)
-		for {
-			_, ctrlErr := request.Reader.Read(ctrlBuf)
-			if ctrlErr != nil {
-				closeAll()
-				if errors.Is(ctrlErr, io.EOF) || errors.Is(ctrlErr, net.ErrClosed) {
-					return nil
-				}
-				return ctrlErr
-			}
-		}
-	}
 }
 
 // DialContext bounds reqCtx with timeout while honoring earlier cancellation

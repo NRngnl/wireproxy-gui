@@ -1,8 +1,10 @@
 package ui
 
 import (
+	"context"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -49,12 +51,9 @@ func (w *workbench) localForwardsEmpty(c *ui.Context, tk *theme.Tokens) {
 }
 
 func (w *workbench) forwardState(sel *selectedProfile, r profile.LocalForward) application.LocalForwardState {
-	if !sel.Locked || sel.Status != application.StatusRunning {
-		return application.LocalForwardState{Key: r.Key(), Status: application.LocalForwardSaved}
-	}
-	for _, s := range sel.Forwards {
-		if s.Key == r.Key() {
-			return s
+	if sel.Locked && sel.Status == application.StatusRunning {
+		if i := slices.IndexFunc(sel.Forwards, func(s application.LocalForwardState) bool { return s.Key == r.Key() }); i >= 0 {
+			return sel.Forwards[i]
 		}
 	}
 	return application.LocalForwardState{Key: r.Key(), Status: application.LocalForwardSaved}
@@ -163,12 +162,12 @@ func btoi(b bool) float32 {
 func (w *workbench) localForwardActions(c *ui.Context, sel *selectedProfile, id string, r profile.LocalForward, st application.LocalForwardState) {
 	if st.Status == application.LocalForwardError {
 		if action.Button(c.Key("lfretry"+id), tr("Retry"), action.ButtonProps{Size: theme.Small}).Clicked() {
-			w.forwardCall(func() error { return w.core.RetryLocalForward(w.ctx(), sel.Profile.ID, r.Key()) })
+			w.forwardCall(func() error { return w.core.RetryLocalForward(context.Background(), sel.Profile.ID, r.Key()) })
 		}
 	}
 	if action.ActionIcon(c.Key("lfcopy"+id), lucide.Copy(), action.ActionIconProps{Size: theme.Small, Title: tr("Copy listen address")}).Clicked() {
 		mygo.Clipboard.WriteText(r.ListenAddr)
-		w.info, w.infoShut = tr("Copied {{.Address}}", map[string]any{"Address": r.ListenAddr}), false
+		w.setInfo(tr("Copied {{.Address}}", map[string]any{"Address": r.ListenAddr}))
 	}
 	if action.ActionIcon(c.Key("lfedit"+id), lucide.Pencil(), action.ActionIconProps{Size: theme.Small, Title: tr("Edit")}).Clicked() {
 		next := localForwardForm{}
@@ -180,7 +179,7 @@ func (w *workbench) localForwardActions(c *ui.Context, sel *selectedProfile, id 
 		if st.Status == application.LocalForwardActive {
 			w.lf.Remove, w.lf.Removing = &key, true
 		} else {
-			w.forwardCall(func() error { return w.core.RemoveLocalForward(w.ctx(), sel.Profile.ID, key) })
+			w.forwardCall(func() error { return w.core.RemoveLocalForward(context.Background(), sel.Profile.ID, key) })
 		}
 	}
 }
@@ -195,6 +194,6 @@ func (w *workbench) localForwardRemoveModal(c *ui.Context, sel *selectedProfile)
 	}) {
 		key := *w.lf.Remove
 		w.lf.Removing = false
-		w.forwardCall(func() error { return w.core.RemoveLocalForward(w.ctx(), sel.Profile.ID, key) })
+		w.forwardCall(func() error { return w.core.RemoveLocalForward(context.Background(), sel.Profile.ID, key) })
 	}
 }

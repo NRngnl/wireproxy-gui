@@ -24,7 +24,7 @@ func (w *workbench) view(c *ui.Context) {
 		cw, ch := w.window.ContentSize()
 		w.width, w.height = float32(cw), float32(ch)
 	}
-	narrow := w.width > 0 && w.width < narrowBelow
+	narrow := w.isNarrow()
 	root.Children(func() {
 		if !narrow || w.railOpen {
 			w.rail(c, tk, narrow)
@@ -142,12 +142,7 @@ func (w *workbench) connectButton(c *ui.Context, sel *selectedProfile) {
 			w.core.Disconnect(id)
 		}
 	} else if action.Button(c.Key("connect"), tr("Connect"), action.ButtonProps{Variant: action.Primary, Size: w.size()}).Shrink(0).Clicked() {
-		d, sel := w.draft, w.frame.Selected
-		go func() {
-			if w.persist("Connect profile", d, sel) {
-				w.report("Connect profile", w.core.Connect(id))
-			}
-		}()
+		w.persistAndRun("Connect profile", func() error { return w.core.Connect(id) })
 	}
 }
 

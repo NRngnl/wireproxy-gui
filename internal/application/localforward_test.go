@@ -100,16 +100,7 @@ func TestConnectAllStartsWithClonedRules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		runtime.mu.Lock()
-		n := len(runtime.startProfiles)
-		runtime.mu.Unlock()
-		if n > 0 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitFor(t, func() bool { return runtime.startCallCount() > 0 }, "ConnectAll start")
 	runtime.mu.Lock()
 	started := runtime.startProfiles[0]
 	runtime.mu.Unlock()

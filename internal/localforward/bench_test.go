@@ -16,21 +16,9 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 )
 
-func freeUDPAddrTB(tb testing.TB) string {
-	tb.Helper()
-	var lc net.ListenConfig
-	pc, err := lc.ListenPacket(context.Background(), "udp", "127.0.0.1:0")
-	if err != nil {
-		tb.Fatal(err)
-	}
-	addr := pc.LocalAddr().String()
-	_ = pc.Close()
-	return addr
-}
-
 func BenchmarkServeUDPRelayGvisor(b *testing.B) {
 	s, remote := newGvisorUDPEcho(b)
-	listen := freeUDPAddrTB(b)
+	listen := freeUDPAddr(b)
 	set := New(b.Context(), Dialer{UDP: func(_ context.Context, _ string) (net.Conn, error) {
 		return gonet.DialUDP(s, nil, &remote, ipv4.ProtocolNumber)
 	}}, socksconn.Timeouts{UDPIdle: time.Minute}, nil)

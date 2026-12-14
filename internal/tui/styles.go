@@ -2,17 +2,9 @@ package tui
 
 import "charm.land/lipgloss/v2"
 
-// Status colors mirror the hex values used for the tray icons in
-// internal/ui/app.go, so the TUI and desktop GUI read as the same product.
 var (
-	colorConnected    = lipgloss.Color("#34c759")
-	colorDisconnected = lipgloss.Color("#8e8e93")
-	colorConnecting   = lipgloss.Color("#ff9500")
-	colorError        = lipgloss.Color("#ff3b30")
-)
+	colorError = lipgloss.Color("#ff3b30")
 
-// Lipgloss picks up NO_COLOR and terminal capability detection natively; styles here intentionally avoid forcing a color profile.
-var (
 	titleStyle = lipgloss.NewStyle().
 			Bold(true).
 			Padding(0, 1)
@@ -20,7 +12,9 @@ var (
 	borderStyle = lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder())
 
-	sidebarStyle = borderStyle
+	sidebarStyle     = borderStyle
+	detailStyle      = borderStyle
+	logViewportStyle = borderStyle
 
 	errorBannerStyle = lipgloss.NewStyle().
 				Bold(true).
@@ -28,32 +22,16 @@ var (
 				Background(colorError).
 				Padding(0, 1)
 
+	toastStyle = errorBannerStyle
+
 	emptyStateStyle = lipgloss.NewStyle().
 			Padding(1, 2).
 			Foreground(lipgloss.Color("240"))
 
-	statusConnectedStyle    = lipgloss.NewStyle().Foreground(colorConnected)
-	statusDisconnectedStyle = lipgloss.NewStyle().Foreground(colorDisconnected)
-	statusConnectingStyle   = lipgloss.NewStyle().Foreground(colorConnecting)
-	statusErrorStyle        = lipgloss.NewStyle().Foreground(colorError)
-
 	selectedItemStyle = lipgloss.NewStyle().
 				Bold(true).
 				Foreground(lipgloss.Color("#ffffff"))
-)
-
-// Detail pane and log viewport styles added for Task 4.
-var (
-	detailStyle = borderStyle
-
-	logViewportStyle = borderStyle
 
 	detailLabelStyle = lipgloss.NewStyle().
 				Bold(true)
-
-	toastStyle = lipgloss.NewStyle().
-			Bold(true).
-			Foreground(lipgloss.Color("#ffffff")).
-			Background(colorError).
-			Padding(0, 1)
 )

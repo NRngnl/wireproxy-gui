@@ -2,9 +2,6 @@ package tui
 
 import "charm.land/bubbles/v2/key"
 
-// keyMap declares every key binding used by the TUI. Task 1 wires the
-// navigation and quit bindings; later tasks wire the remaining actions
-// without changing this file's structure.
 type keyMap struct {
 	Up   key.Binding
 	Down key.Binding
@@ -32,7 +29,6 @@ type keyMap struct {
 	Forwards      key.Binding
 }
 
-// keys is the single instance of keyMap used throughout the TUI.
 var keys = keyMap{
 	Up: key.NewBinding(
 		key.WithKeys("up", "k"),
@@ -129,10 +125,7 @@ var keys = keyMap{
 	),
 }
 
-// ShortHelp implements the bubbles/help.KeyMap interface (also mirrored as
-// screens.Bindings so internal/tui/screens/help.go can render this keyMap
-// without importing the tui package). Added for Task 5; do not change any
-// existing field or binding above this point.
+// ShortHelp implements the bubbles/help.KeyMap interface.
 func (k keyMap) ShortHelp() []key.Binding {
 	return []key.Binding{k.Up, k.Down, k.Connect, k.Add, k.Edit, k.Delete, k.Help, k.Quit}
 }

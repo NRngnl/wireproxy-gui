@@ -1,7 +1,9 @@
 package socksconn
 
 import (
+	"errors"
 	"net"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -9,11 +11,9 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
-	"gvisor.dev/gvisor/pkg/tcpip/link/loopback"
-	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
-	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 )
+
+var errTestBufTooLarge = errors.New("buffer size not permitted")
 
 type unwrapWrapper struct {
 	net.Conn
@@ -61,25 +61,7 @@ func (c *tcpTuneRecorderConn) SetKeepAlivePeriod(d time.Duration) error {
 }
 
 func TestWrapTCPEnablesKeepAliveAndNoDelayOnGvisorConn(t *testing.T) {
-	s := stack.New(stack.Options{
-		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
-		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
-	})
-	defer func() {
-		s.Close()
-		s.Wait()
-	}()
-	if err := s.CreateNIC(1, loopback.New()); err != nil {
-		t.Fatal(err)
-	}
-	addr := tcpip.AddrFrom4([4]byte{10, 0, 0, 1})
-	if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{
-		Protocol:          header.IPv4ProtocolNumber,
-		AddressWithPrefix: addr.WithPrefix(),
-	}, stack.AddressProperties{}); err != nil {
-		t.Fatal(err)
-	}
-	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}})
+	s, addr := newGvisorStack(t)
 	full := tcpip.FullAddress{NIC: 1, Addr: addr, Port: 8080}
 	ln, err := gonet.ListenTCP(s, full, header.IPv4ProtocolNumber)
 	if err != nil {
@@ -116,8 +98,9 @@ func TestWrapTCPEnablesKeepAliveAndNoDelayOnGvisorConn(t *testing.T) {
 		t.Fatal("TCP_QUICKACK not enabled on wrapped gonet conn")
 	}
 	var idle tcpip.KeepaliveIdleOption
-	if err := ep.GetSockOpt(&idle); err != nil {
-		t.Fatal(err)
+	terr := ep.GetSockOpt(&idle)
+	if terr != nil {
+		t.Fatal(terr)
 	}
 	if got := idle; got != tcpip.KeepaliveIdleOption(keepAlivePeriod) {
 		t.Fatalf("idle = %v, want %v", got, keepAlivePeriod)
@@ -151,4 +134,58 @@ func TestGvisorEndpointEdgeCasesAndTuneHelpers(t *testing.T) {
 	}
 	defer udpLn.Close()
 	TuneUDPConn(udpLn)
+}
+
+type udpBufferRecorderConn struct {
+	net.PacketConn
+	maxRead  int
+	maxWrite int
+	readTry  []int
+	writeTry []int
+	readSet  int
+	writeSet int
+}
+
+func (c *udpBufferRecorderConn) SetReadBuffer(n int) error {
+	c.readTry = append(c.readTry, n)
+	if n > c.maxRead {
+		return errTestBufTooLarge
+	}
+	c.readSet = n
+	return nil
+}
+
+func (c *udpBufferRecorderConn) SetWriteBuffer(n int) error {
+	c.writeTry = append(c.writeTry, n)
+	if n > c.maxWrite {
+		return errTestBufTooLarge
+	}
+	c.writeSet = n
+	return nil
+}
+
+func TestTuneUDPConnBufferLadder(t *testing.T) {
+	rec := &udpBufferRecorderConn{
+		maxRead:  4 << 20,
+		maxWrite: 2 << 20,
+	}
+	TuneUDPConn(rec)
+
+	wantReadTry := []int{7 << 20, 4 << 20}
+	wantWriteTry := []int{7 << 20, 4 << 20, 2 << 20}
+	if !slices.Equal(rec.readTry, wantReadTry) || rec.readSet != 4<<20 {
+		t.Fatalf("read ladder = (%v, set=%d), want (%v, %d)", rec.readTry, rec.readSet, wantReadTry, 4<<20)
+	}
+	if !slices.Equal(rec.writeTry, wantWriteTry) || rec.writeSet != 2<<20 {
+		t.Fatalf("write ladder = (%v, set=%d), want (%v, %d)", rec.writeTry, rec.writeSet, wantWriteTry, 2<<20)
+	}
+
+	allFail := &udpBufferRecorderConn{}
+	TuneUDPConn(allFail)
+	if !slices.Equal(allFail.readTry, udpSocketBufferLadder[:]) {
+		t.Fatalf("all-fail read tries = %v, want %v", allFail.readTry, udpSocketBufferLadder)
+	}
+	if !slices.Equal(allFail.writeTry, udpSocketBufferLadder[:]) {
+		t.Fatalf("all-fail write tries = %v, want %v", allFail.writeTry, udpSocketBufferLadder)
+	}
 }

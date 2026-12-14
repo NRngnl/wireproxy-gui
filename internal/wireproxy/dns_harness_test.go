@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -33,6 +34,8 @@ type testDNSServer struct {
 	delayAAAA   time.Duration
 	noA         bool
 	noAAAA      bool
+	closed      atomic.Bool
+	wg          sync.WaitGroup
 }
 
 func newTestDNSServer(tb testing.TB, ttl uint32) *testDNSServer {
@@ -85,8 +88,12 @@ func newTestDNSServerAddrs(tb testing.TB, ttl uint32, clientAddrs []netip.Addr, 
 	if err != nil {
 		tb.Fatal(err)
 	}
-	tb.Cleanup(func() { _ = conn.Close() })
-	go srv.serve(conn)
+	tb.Cleanup(func() {
+		srv.closed.Store(true)
+		_ = conn.Close()
+		srv.wg.Wait()
+	})
+	srv.wg.Go(func() { srv.serve(conn) })
 	return srv
 }
 
@@ -132,10 +139,13 @@ func (s *testDNSServer) serve(conn interface {
 			delay += s.delayAAAA
 		}
 		if delay > 0 {
-			go func() {
+			s.wg.Go(func() {
 				time.Sleep(delay)
+				if s.closed.Load() {
+					return
+				}
 				_, _ = conn.WriteTo(reply, addr)
-			}()
+			})
 			continue
 		}
 		_, _ = conn.WriteTo(reply, addr)

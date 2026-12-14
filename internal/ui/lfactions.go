@@ -7,8 +7,6 @@ import (
 	"github.com/NRngnl/wireproxy-gui/internal/profile"
 )
 
-func (w *workbench) ctx() context.Context { return context.Background() }
-
 func (w *workbench) forwardCall(fn func() error) {
 	go func() { w.report("Local forward", fn()) }()
 }
@@ -34,9 +32,9 @@ func (w *workbench) submitForward(profileID string) {
 	go func() {
 		var err error
 		if editing != nil {
-			err = w.core.UpdateLocalForward(w.ctx(), profileID, *editing, rule)
+			err = w.core.UpdateLocalForward(context.Background(), profileID, *editing, rule)
 		} else {
-			err = w.core.AddLocalForward(w.ctx(), profileID, rule)
+			err = w.core.AddLocalForward(context.Background(), profileID, rule)
 		}
 		w.window.Update(func() { w.applyForwardSaved(profileID, seq, err) })
 	}()
@@ -52,9 +50,4 @@ func (w *workbench) applyForwardSaved(profileID string, seq int, err error) {
 		return
 	}
 	w.setForwardForm(localForwardForm{})
-}
-
-func (w *workbench) selectedProfileID() string {
-	id, _ := w.selectedID.Load().(string)
-	return id
 }

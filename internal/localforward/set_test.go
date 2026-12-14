@@ -130,22 +130,7 @@ func TestApplyPortConflictLiveSessionAndRemoval(t *testing.T) {
 }
 
 func TestUDPRelayAndIdleExpiry(t *testing.T) {
-	var lc net.ListenConfig
-	echo, err := lc.ListenPacket(t.Context(), "udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer echo.Close()
-	go func() {
-		buf := make([]byte, 1500)
-		for {
-			n, addr, err := echo.ReadFrom(buf)
-			if err != nil {
-				return
-			}
-			_, _ = echo.WriteTo(buf[:n], addr)
-		}
-	}()
+	echo := startUDPEcho(t)
 	var d net.Dialer
 	var dials atomic.Int32
 	set := New(t.Context(), Dialer{UDP: func(ctx context.Context, addr string) (net.Conn, error) {
@@ -153,12 +138,7 @@ func TestUDPRelayAndIdleExpiry(t *testing.T) {
 		return d.DialContext(ctx, "udp", addr)
 	}}, socksconn.Timeouts{UDPIdle: 200 * time.Millisecond}, nil)
 	defer set.Close()
-	probe, err := lc.ListenPacket(t.Context(), "udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	listen := probe.LocalAddr().String()
-	_ = probe.Close()
+	listen := freeUDPAddr(t)
 	set.Apply([]profile.LocalForward{{Protocol: profile.PortForwardUDP, ListenAddr: listen, TargetAddr: echo.LocalAddr().String()}})
 	client, err := d.DialContext(t.Context(), "udp", listen)
 	if err != nil {
@@ -270,13 +250,7 @@ func TestDialErrorClearsAfterSuccess(t *testing.T) {
 }
 
 func TestSetCloseDoesNotHangOnUDPSessions(t *testing.T) {
-	var lc net.ListenConfig
-	probe, err := lc.ListenPacket(t.Context(), "udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	listen := probe.LocalAddr().String()
-	_ = probe.Close()
+	listen := freeUDPAddr(t)
 	var d net.Dialer
 	set := New(t.Context(), Dialer{UDP: func(ctx context.Context, addr string) (net.Conn, error) {
 		return d.DialContext(ctx, "udp", addr)
@@ -331,22 +305,7 @@ func TestCancelReleasesListenersWithoutClose(t *testing.T) {
 }
 
 func TestUDPSourcesKeepSessionsWhileLive(t *testing.T) {
-	var lc net.ListenConfig
-	echo, err := lc.ListenPacket(t.Context(), "udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer echo.Close()
-	go func() {
-		buf := make([]byte, 64)
-		for {
-			n, addr, err := echo.ReadFrom(buf)
-			if err != nil {
-				return
-			}
-			_, _ = echo.WriteTo(buf[:n], addr)
-		}
-	}()
+	echo := startUDPEcho(t)
 	var d net.Dialer
 	var dials atomic.Int32
 	set := New(t.Context(), Dialer{UDP: func(ctx context.Context, addr string) (net.Conn, error) {
@@ -354,12 +313,7 @@ func TestUDPSourcesKeepSessionsWhileLive(t *testing.T) {
 		return d.DialContext(ctx, "udp", addr)
 	}}, socksconn.Timeouts{}, nil)
 	defer set.Close()
-	probe, err := lc.ListenPacket(t.Context(), "udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	listen := probe.LocalAddr().String()
-	_ = probe.Close()
+	listen := freeUDPAddr(t)
 	set.Apply([]profile.LocalForward{{Protocol: profile.PortForwardUDP, ListenAddr: listen, TargetAddr: echo.LocalAddr().String()}})
 	const sources = 600
 	clients := make([]net.Conn, sources)
@@ -380,7 +334,7 @@ func TestUDPSourcesKeepSessionsWhileLive(t *testing.T) {
 	}
 	_ = clients[0].SetReadDeadline(time.Now().Add(2 * time.Second))
 	_, _ = clients[0].Write([]byte("y"))
-	_, err = clients[0].Read(reply)
+	_, err := clients[0].Read(reply)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -421,13 +375,7 @@ type failWriteConn struct{ net.Conn }
 func (failWriteConn) Write([]byte) (int, error) { return 0, errDial }
 
 func TestUDPFirstWriteFailureIsReported(t *testing.T) {
-	var lc net.ListenConfig
-	probe, err := lc.ListenPacket(t.Context(), "udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	listen := probe.LocalAddr().String()
-	_ = probe.Close()
+	listen := freeUDPAddr(t)
 	var d net.Dialer
 	set := New(t.Context(), Dialer{UDP: func(ctx context.Context, addr string) (net.Conn, error) {
 		c, err := d.DialContext(ctx, "udp", addr)

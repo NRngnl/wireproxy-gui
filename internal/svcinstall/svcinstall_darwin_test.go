@@ -7,35 +7,32 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/NRngnl/wireproxy-gui/internal/lock"
 )
 
-// recordedCall captures one fake runCommand invocation for assertions.
+var errLaunchctlExit113 = errors.New("exit status 113")
+
 type recordedCall struct {
 	name string
 	args []string
 }
 
-// swapRunCommand installs a fake runCommand for the duration of a test,
-// restoring the original via t.Cleanup, and returns a pointer to the
-// slice of calls recorded so far (appended to as the fake is invoked).
-func swapRunCommand(t *testing.T, fn func(ctx context.Context, name string, args ...string) ([]byte, error)) *[]recordedCall {
+func swapRunCommand(t *testing.T, fn func(context.Context, string, ...string) ([]byte, error)) *[]recordedCall {
 	t.Helper()
 	orig := runCommand
 	t.Cleanup(func() { runCommand = orig })
 
 	calls := &[]recordedCall{}
 	runCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
-		*calls = append(*calls, recordedCall{name: name, args: append([]string(nil), args...)})
+		*calls = append(*calls, recordedCall{name: name, args: slices.Clone(args)})
 		return fn(ctx, name, args...)
 	}
 	return calls
 }
 
-// setFakeHome redirects os.UserHomeDir() (via $HOME on darwin) to a
-// fresh temp directory for the duration of a test.
 func setFakeHome(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -51,15 +48,30 @@ func expectedLogDir(home string) string {
 	return filepath.Join(home, "Library", "Logs", "wireproxy-daemon")
 }
 
+func writeDummyPlist(t *testing.T, home string) string {
+	t.Helper()
+	agentsDir := filepath.Join(home, "Library", "LaunchAgents")
+	err := os.MkdirAll(agentsDir, 0o755)
+	if err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	path := expectedPlistPath(home)
+	err = os.WriteFile(path, []byte("<plist/>"), 0o600)
+	if err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	return path
+}
+
 func TestDarwinInstall_FreshTarget_WritesPlistAndCreatesLogDir(t *testing.T) {
 	home := setFakeHome(t)
-	calls := swapRunCommand(t, func(ctx context.Context, name string, args ...string) ([]byte, error) {
+	calls := swapRunCommand(t, func(context.Context, string, ...string) ([]byte, error) {
 		return []byte("ok"), nil
 	})
 
 	inst := darwinInstaller{}
 	storePath := filepath.Join(t.TempDir(), "profiles.json")
-	err := inst.Install(context.Background(), Options{
+	err := inst.Install(t.Context(), Options{
 		StorePath:        storePath,
 		DaemonBinaryPath: filepath.Join(t.TempDir(), "wireproxy-daemon"),
 	})
@@ -67,11 +79,13 @@ func TestDarwinInstall_FreshTarget_WritesPlistAndCreatesLogDir(t *testing.T) {
 		t.Fatalf("Install() = %v, want nil", err)
 	}
 
-	plistPath := expectedPlistPath(home)
-	if _, statErr := os.Stat(plistPath); statErr != nil {
-		t.Fatalf("expected plist at %s: %v", plistPath, statErr)
+	path := expectedPlistPath(home)
+	_, statErr := os.Stat(path)
+	if statErr != nil {
+		t.Fatalf("expected plist at %s: %v", path, statErr)
 	}
-	if _, statErr := os.Stat(expectedLogDir(home)); statErr != nil {
+	_, statErr = os.Stat(expectedLogDir(home))
+	if statErr != nil {
 		t.Fatalf("expected log dir %s to be created: %v", expectedLogDir(home), statErr)
 	}
 
@@ -82,12 +96,12 @@ func TestDarwinInstall_FreshTarget_WritesPlistAndCreatesLogDir(t *testing.T) {
 
 func TestDarwinInstall_FreshTarget_DoesNotUnloadFirst(t *testing.T) {
 	setFakeHome(t)
-	calls := swapRunCommand(t, func(ctx context.Context, name string, args ...string) ([]byte, error) {
+	calls := swapRunCommand(t, func(context.Context, string, ...string) ([]byte, error) {
 		return []byte("ok"), nil
 	})
 
 	inst := darwinInstaller{}
-	err := inst.Install(context.Background(), Options{
+	err := inst.Install(t.Context(), Options{
 		StorePath:        filepath.Join(t.TempDir(), "profiles.json"),
 		DaemonBinaryPath: filepath.Join(t.TempDir(), "wireproxy-daemon"),
 	})
@@ -104,23 +118,14 @@ func TestDarwinInstall_FreshTarget_DoesNotUnloadFirst(t *testing.T) {
 
 func TestDarwinInstall_AlreadyInstalledTarget_UnloadsThenLoads(t *testing.T) {
 	home := setFakeHome(t)
+	writeDummyPlist(t, home)
 
-	// Pre-create the plist file so Install sees an already-installed
-	// target.
-	agentsDir := filepath.Join(home, "Library", "LaunchAgents")
-	if err := os.MkdirAll(agentsDir, 0o755); err != nil {
-		t.Fatalf("MkdirAll: %v", err)
-	}
-	if err := os.WriteFile(expectedPlistPath(home), []byte("<plist/>"), 0o644); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
-
-	calls := swapRunCommand(t, func(ctx context.Context, name string, args ...string) ([]byte, error) {
+	calls := swapRunCommand(t, func(context.Context, string, ...string) ([]byte, error) {
 		return []byte("ok"), nil
 	})
 
 	inst := darwinInstaller{}
-	err := inst.Install(context.Background(), Options{
+	err := inst.Install(t.Context(), Options{
 		StorePath:        filepath.Join(t.TempDir(), "profiles.json"),
 		DaemonBinaryPath: filepath.Join(t.TempDir(), "wireproxy-daemon"),
 	})
@@ -141,13 +146,14 @@ func TestDarwinInstall_AlreadyInstalledTarget_UnloadsThenLoads(t *testing.T) {
 
 func TestDarwinUninstall_NotInstalled_NoOpNoCalls(t *testing.T) {
 	setFakeHome(t)
-	calls := swapRunCommand(t, func(ctx context.Context, name string, args ...string) ([]byte, error) {
+	calls := swapRunCommand(t, func(context.Context, string, ...string) ([]byte, error) {
 		t.Fatalf("runCommand should not be invoked when nothing is installed")
 		return nil, nil
 	})
 
 	inst := darwinInstaller{}
-	if err := inst.Uninstall(context.Background()); err != nil {
+	err := inst.Uninstall(t.Context())
+	if err != nil {
 		t.Fatalf("Uninstall() = %v, want nil", err)
 	}
 	if len(*calls) != 0 {
@@ -157,31 +163,26 @@ func TestDarwinUninstall_NotInstalled_NoOpNoCalls(t *testing.T) {
 
 func TestDarwinUninstall_Installed_UnloadsThenRemoves_KeepsLogDir(t *testing.T) {
 	home := setFakeHome(t)
-
-	agentsDir := filepath.Join(home, "Library", "LaunchAgents")
-	if err := os.MkdirAll(agentsDir, 0o755); err != nil {
-		t.Fatalf("MkdirAll: %v", err)
-	}
-	plistPath := expectedPlistPath(home)
-	if err := os.WriteFile(plistPath, []byte("<plist/>"), 0o644); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
+	path := writeDummyPlist(t, home)
 
 	logDirPath := expectedLogDir(home)
-	if err := os.MkdirAll(logDirPath, 0o755); err != nil {
+	err := os.MkdirAll(logDirPath, 0o755)
+	if err != nil {
 		t.Fatalf("MkdirAll log dir: %v", err)
 	}
 	logFile := filepath.Join(logDirPath, "stdout.log")
-	if err := os.WriteFile(logFile, []byte("some log data"), 0o644); err != nil {
+	err = os.WriteFile(logFile, []byte("some log data"), 0o600)
+	if err != nil {
 		t.Fatalf("WriteFile log: %v", err)
 	}
 
-	calls := swapRunCommand(t, func(ctx context.Context, name string, args ...string) ([]byte, error) {
+	calls := swapRunCommand(t, func(context.Context, string, ...string) ([]byte, error) {
 		return []byte("ok"), nil
 	})
 
 	inst := darwinInstaller{}
-	if err := inst.Uninstall(context.Background()); err != nil {
+	err = inst.Uninstall(t.Context())
+	if err != nil {
 		t.Fatalf("Uninstall() = %v, want nil", err)
 	}
 
@@ -189,51 +190,41 @@ func TestDarwinUninstall_Installed_UnloadsThenRemoves_KeepsLogDir(t *testing.T) 
 		t.Fatalf("expected a single unload call, got %+v", *calls)
 	}
 
-	if _, statErr := os.Stat(plistPath); !os.IsNotExist(statErr) {
+	_, statErr := os.Stat(path)
+	if !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("expected plist to be removed, stat err = %v", statErr)
 	}
 
-	if _, statErr := os.Stat(logFile); statErr != nil {
+	_, statErr = os.Stat(logFile)
+	if statErr != nil {
 		t.Fatalf("expected log file to survive uninstall, stat err = %v", statErr)
 	}
 }
 
 func TestDarwinUninstall_ToleratesAlreadyUnloaded(t *testing.T) {
 	home := setFakeHome(t)
+	path := writeDummyPlist(t, home)
 
-	agentsDir := filepath.Join(home, "Library", "LaunchAgents")
-	if err := os.MkdirAll(agentsDir, 0o755); err != nil {
-		t.Fatalf("MkdirAll: %v", err)
-	}
-	plistPath := expectedPlistPath(home)
-	if err := os.WriteFile(plistPath, []byte("<plist/>"), 0o644); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
-
-	swapRunCommand(t, func(ctx context.Context, name string, args ...string) ([]byte, error) {
-		return []byte("Could not find specified service"), errors.New("exit status 113")
+	swapRunCommand(t, func(context.Context, string, ...string) ([]byte, error) {
+		return []byte("Could not find specified service"), errLaunchctlExit113
 	})
 
 	inst := darwinInstaller{}
-	if err := inst.Uninstall(context.Background()); err != nil {
+	err := inst.Uninstall(t.Context())
+	if err != nil {
 		t.Fatalf("Uninstall() = %v, want nil (already-unloaded job tolerated)", err)
 	}
-	if _, statErr := os.Stat(plistPath); !os.IsNotExist(statErr) {
+	_, statErr := os.Stat(path)
+	if !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("expected plist to be removed even when unload reports already-unloaded, stat err = %v", statErr)
 	}
 }
 
 func TestDarwinStatus_LoadedAndRunning(t *testing.T) {
 	home := setFakeHome(t)
-	agentsDir := filepath.Join(home, "Library", "LaunchAgents")
-	if err := os.MkdirAll(agentsDir, 0o755); err != nil {
-		t.Fatalf("MkdirAll: %v", err)
-	}
-	if err := os.WriteFile(expectedPlistPath(home), []byte("<plist/>"), 0o644); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
+	writeDummyPlist(t, home)
 
-	swapRunCommand(t, func(ctx context.Context, name string, args ...string) ([]byte, error) {
+	swapRunCommand(t, func(context.Context, string, ...string) ([]byte, error) {
 		return []byte(`{
 	"Label" = "com.github.nrngnl.wireproxy-daemon";
 	"LastExitStatus" = 0;
@@ -241,7 +232,7 @@ func TestDarwinStatus_LoadedAndRunning(t *testing.T) {
 };`), nil
 	})
 
-	st, err := darwinInstaller{}.Status(context.Background())
+	st, err := darwinInstaller{}.Status(t.Context())
 	if err != nil {
 		t.Fatalf("Status() = %v, want nil", err)
 	}
@@ -258,22 +249,16 @@ func TestDarwinStatus_LoadedAndRunning(t *testing.T) {
 
 func TestDarwinStatus_LoadedNotRunning(t *testing.T) {
 	home := setFakeHome(t)
-	agentsDir := filepath.Join(home, "Library", "LaunchAgents")
-	if err := os.MkdirAll(agentsDir, 0o755); err != nil {
-		t.Fatalf("MkdirAll: %v", err)
-	}
-	if err := os.WriteFile(expectedPlistPath(home), []byte("<plist/>"), 0o644); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
+	writeDummyPlist(t, home)
 
-	swapRunCommand(t, func(ctx context.Context, name string, args ...string) ([]byte, error) {
+	swapRunCommand(t, func(context.Context, string, ...string) ([]byte, error) {
 		return []byte(`{
 	"Label" = "com.github.nrngnl.wireproxy-daemon";
 	"LastExitStatus" = 0;
 };`), nil
 	})
 
-	st, err := darwinInstaller{}.Status(context.Background())
+	st, err := darwinInstaller{}.Status(t.Context())
 	if err != nil {
 		t.Fatalf("Status() = %v, want nil", err)
 	}
@@ -290,19 +275,13 @@ func TestDarwinStatus_LoadedNotRunning(t *testing.T) {
 
 func TestDarwinStatus_NotLoadedAtAll(t *testing.T) {
 	home := setFakeHome(t)
-	agentsDir := filepath.Join(home, "Library", "LaunchAgents")
-	if err := os.MkdirAll(agentsDir, 0o755); err != nil {
-		t.Fatalf("MkdirAll: %v", err)
-	}
-	if err := os.WriteFile(expectedPlistPath(home), []byte("<plist/>"), 0o644); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
+	writeDummyPlist(t, home)
 
-	swapRunCommand(t, func(ctx context.Context, name string, args ...string) ([]byte, error) {
-		return []byte("Could not find specified service"), errors.New("exit status 113")
+	swapRunCommand(t, func(context.Context, string, ...string) ([]byte, error) {
+		return []byte("Could not find specified service"), errLaunchctlExit113
 	})
 
-	st, err := darwinInstaller{}.Status(context.Background())
+	st, err := darwinInstaller{}.Status(t.Context())
 	if err != nil {
 		t.Fatalf("Status() = %v, want nil", err)
 	}
@@ -319,12 +298,12 @@ func TestDarwinStatus_NotLoadedAtAll(t *testing.T) {
 
 func TestDarwinStatus_NotInstalled(t *testing.T) {
 	setFakeHome(t)
-	swapRunCommand(t, func(ctx context.Context, name string, args ...string) ([]byte, error) {
+	swapRunCommand(t, func(context.Context, string, ...string) ([]byte, error) {
 		t.Fatalf("runCommand should not be invoked when the plist is absent")
 		return nil, nil
 	})
 
-	st, err := darwinInstaller{}.Status(context.Background())
+	st, err := darwinInstaller{}.Status(t.Context())
 	if err != nil {
 		t.Fatalf("Status() = %v, want nil", err)
 	}
@@ -345,15 +324,15 @@ func TestDarwinInstall_ErrLockHeld_NoRunCommandInvoked(t *testing.T) {
 	if !ok {
 		t.Fatal("expected to acquire lock in test setup")
 	}
-	defer l.Release()
+	t.Cleanup(func() { _ = l.Release() })
 
-	calls := swapRunCommand(t, func(ctx context.Context, name string, args ...string) ([]byte, error) {
+	calls := swapRunCommand(t, func(context.Context, string, ...string) ([]byte, error) {
 		t.Fatalf("runCommand should not be invoked when the lock is held and Force is false")
 		return nil, nil
 	})
 
 	inst := darwinInstaller{}
-	err = inst.Install(context.Background(), Options{
+	err = inst.Install(t.Context(), Options{
 		StorePath:        storePath,
 		DaemonBinaryPath: filepath.Join(t.TempDir(), "wireproxy-daemon"),
 	})

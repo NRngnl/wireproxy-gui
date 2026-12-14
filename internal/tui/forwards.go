@@ -88,15 +88,16 @@ func (m *model) applyForwardResult(msg forwardResultMsg) tea.Cmd {
 		return nil
 	}
 	m.forwards.Busy = false
+	isForm := msg.action == screens.LocalForwardsAdd || msg.action == screens.LocalForwardsUpdate
 	if msg.err != nil {
 		m.forwards.Err = msg.err.Error()
-		if msg.action == screens.LocalForwardsAdd || msg.action == screens.LocalForwardsUpdate {
+		if isForm {
 			return m.forwards.ReopenForm()
 		}
 		return nil
 	}
 	m.forwards.Err = ""
-	if msg.action == screens.LocalForwardsAdd || msg.action == screens.LocalForwardsUpdate {
+	if isForm {
 		m.forwards.CloseForm()
 	}
 	m.refreshForwards()

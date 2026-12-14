@@ -16,9 +16,6 @@ import (
 	"github.com/NRngnl/wireproxy-gui/internal/profile"
 )
 
-// shutdownWaitTimeout bounds how long Run waits for core.Shutdown to finish
-// stopping running profiles once the Bubble Tea program loop exits,
-// matching internal/ui/app.go's shutdown() pattern.
 const shutdownWaitTimeout = 5 * time.Second
 
 // Application is the inbound port the TUI depends on. It mirrors
@@ -53,8 +50,6 @@ type Application interface {
 	Shutdown(context.Context) error
 }
 
-// changeMsg wraps an application.Change delivered from core.Changes() so it
-// can flow through the Bubble Tea message loop.
 type changeMsg struct {
 	change application.Change
 }
@@ -69,13 +64,6 @@ func Run(core Application, loadErr error, noColor bool) error {
 	return run(core, loadErr, true)
 }
 
-// run is the testable core of Run: it accepts explicit tea.ProgramOptions so
-// tests can supply non-TTY input/output and avoid blocking on the real
-// terminal, while Run's public signature stays unchanged for callers.
-// Regardless of whether program.Run() itself errors, run always attempts
-// core.Shutdown before returning, matching internal/ui/app.go's shutdown()
-// pattern: run.Run()'s error takes priority as the returned error when both
-// fail, but Shutdown is never skipped just because Run() errored.
 func run(core Application, loadErr error, altScreen bool, opts ...tea.ProgramOption) error {
 	model := newModel(core, loadErr)
 	model.altScreen = altScreen

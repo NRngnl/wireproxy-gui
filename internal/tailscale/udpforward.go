@@ -1,7 +1,6 @@
 package tailscale
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -43,11 +42,10 @@ type udpSession struct {
 	source net.Addr
 	ready  atomic.Bool
 
-	mu           sync.Mutex
-	conn         net.Conn
-	pending      [][]byte
-	pendingBytes int
-	closed       bool
+	mu      sync.Mutex
+	conn    net.Conn
+	pending socksconn.PendingPackets
+	closed  bool
 }
 
 func newUDPForward(ctx context.Context, packetConn net.PacketConn, target string, timeouts socksconn.Timeouts, onError func(error)) *udpForward {
@@ -81,7 +79,7 @@ func (f *udpForward) run() error {
 				}
 				return err
 			}
-			f.forward(normalizeAddrPort(src), nil, buf[:n])
+			f.forward(socksconn.NormalizeAddrPort(src), nil, buf[:n])
 		}
 	}
 	for {
@@ -124,13 +122,9 @@ func (f *udpForward) forward(key netip.AddrPort, src net.Addr, payload []byte) {
 	}
 }
 
-func normalizeAddrPort(ap netip.AddrPort) netip.AddrPort {
-	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
-}
-
 func udpSourceKey(src net.Addr) (netip.AddrPort, bool) {
 	if addr, ok := src.(*net.UDPAddr); ok {
-		return normalizeAddrPort(addr.AddrPort()), true
+		return socksconn.NormalizeAddrPort(addr.AddrPort()), true
 	}
 	if src == nil {
 		return netip.AddrPort{}, false
@@ -139,7 +133,7 @@ func udpSourceKey(src net.Addr) (netip.AddrPort, bool) {
 	if err != nil {
 		return netip.AddrPort{}, false
 	}
-	return normalizeAddrPort(key), true
+	return socksconn.NormalizeAddrPort(key), true
 }
 
 func (f *udpForward) open(key netip.AddrPort, src net.Addr) *udpSession {
@@ -237,10 +231,7 @@ func (s *udpSession) send(payload []byte) error {
 		_, err := conn.Write(payload)
 		return err
 	}
-	if len(s.pending) < udpForwardPendingPackets && s.pendingBytes+len(payload) <= udpForwardPendingBytes {
-		s.pending = append(s.pending, bytes.Clone(payload))
-		s.pendingBytes += len(payload)
-	}
+	s.pending.Enqueue(payload, udpForwardPendingPackets, udpForwardPendingBytes)
 	s.mu.Unlock()
 	return nil
 }
@@ -252,11 +243,9 @@ func (s *udpSession) attach(conn net.Conn) bool {
 		return false
 	}
 	s.conn = conn
-	for _, payload := range s.pending {
+	for _, payload := range s.pending.Take() {
 		_, _ = conn.Write(payload)
 	}
-	s.pending = nil
-	s.pendingBytes = 0
 	s.ready.Store(true)
 	return true
 }
@@ -268,8 +257,7 @@ func (s *udpSession) close() {
 		return
 	}
 	s.closed = true
-	s.pending = nil
-	s.pendingBytes = 0
+	s.pending.Clear()
 	if s.conn != nil {
 		_ = s.conn.Close()
 	}

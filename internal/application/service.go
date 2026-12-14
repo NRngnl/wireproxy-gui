@@ -285,10 +285,7 @@ func (s *Service) Save(updated profile.Profile) (SaveResult, error) {
 		}
 	}
 
-	updated.Touch()
-	next := cloneProfiles(s.profiles)
-	next[index] = updated
-	err = s.repository.Save(next)
+	err = s.saveProfileAtLocked(index, updated)
 	if err != nil {
 		if applyExitNode {
 			restoreErr := s.runtime.UpdateExitNode(s.ctx, existing.ID, existing.TailscaleConfig)
@@ -299,7 +296,6 @@ func (s *Service) Save(updated profile.Profile) (SaveResult, error) {
 		s.mu.Unlock()
 		return SaveResult{}, err
 	}
-	s.profiles = next
 	message := "saved profile"
 	if applyExitNode {
 		message = "updated Tailscale exit-node settings"
@@ -317,9 +313,7 @@ func (s *Service) Delete(profileID string) error {
 		s.mu.Unlock()
 		return ErrProfileNotFound
 	}
-	next := make([]profile.Profile, 0, len(s.profiles)-1)
-	next = append(next, s.profiles[:index]...)
-	next = append(next, s.profiles[index+1:]...)
+	next := slices.Delete(cloneProfiles(s.profiles), index, index+1)
 	err := s.repository.Save(next)
 	if err != nil {
 		s.mu.Unlock()
@@ -671,15 +665,11 @@ func (s *Service) Logout(ctx context.Context, profileID string) error {
 	updated := existing
 	updated.TailscaleConfig.AuthKey = ""
 	updated.TailscaleConfig.Authenticated = false
-	updated.Touch()
-	next := cloneProfiles(s.profiles)
-	next[index] = updated
-	err := s.repository.Save(next)
+	err := s.saveProfileAtLocked(index, updated)
 	if err != nil {
 		s.mu.Unlock()
 		return err
 	}
-	s.profiles = next
 	s.mu.Unlock()
 
 	err = s.runtime.Logout(ctx, profileID)
@@ -781,17 +771,25 @@ func (s *Service) markTailscaleAuthenticatedLocked(profileID string) error {
 	updated := existing
 	updated.TailscaleConfig.AuthKey = ""
 	updated.TailscaleConfig.Authenticated = true
-	updated.Touch()
-	next := cloneProfiles(s.profiles)
-	next[index] = updated
-	err := s.repository.Save(next)
+	err := s.saveProfileAtLocked(index, updated)
 	if err != nil {
 		wrapped := fmt.Errorf("save authenticated Tailscale profile: %w", err)
 		s.appendLogLocked(profileID, time.Now(), wrapped.Error())
 		return err
 	}
-	s.profiles = next
 	s.appendLogLocked(profileID, time.Now(), "Tailscale authenticated; auth key removed from saved profile")
+	return nil
+}
+
+func (s *Service) saveProfileAtLocked(index int, updated profile.Profile) error {
+	updated.Touch()
+	next := cloneProfiles(s.profiles)
+	next[index] = cloneProfile(updated)
+	err := s.repository.Save(next)
+	if err != nil {
+		return err
+	}
+	s.profiles = next
 	return nil
 }
 
@@ -840,12 +838,9 @@ func (s *Service) runningBindConflictLocked(candidate profile.Profile) error {
 }
 
 func (s *Service) profileIndexLocked(profileID string) int {
-	for index, item := range s.profiles {
-		if item.ID == profileID {
-			return index
-		}
-	}
-	return -1
+	return slices.IndexFunc(s.profiles, func(item profile.Profile) bool {
+		return item.ID == profileID
+	})
 }
 
 func (s *Service) appendLogLocked(profileID string, at time.Time, message string) {
@@ -974,13 +969,14 @@ func nextAvailableImportPort(usedPorts map[int]bool, start int) (int, bool) {
 
 func cloneProfile(item profile.Profile) profile.Profile {
 	item.LocalForwards = slices.Clone(item.LocalForwards)
+	item.TailscaleConfig.PortForwards = slices.Clone(item.TailscaleConfig.PortForwards)
 	return item
 }
 
 func cloneProfiles(profiles []profile.Profile) []profile.Profile {
-	out := append([]profile.Profile(nil), profiles...)
+	out := slices.Clone(profiles)
 	for i := range out {
-		out[i].LocalForwards = slices.Clone(out[i].LocalForwards)
+		out[i] = cloneProfile(out[i])
 	}
 	return out
 }

@@ -1,8 +1,10 @@
 package socksconn
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -511,4 +513,109 @@ func (c *keepAliveRecorderConn) SetKeepAlivePeriod(d time.Duration) error {
 	defer c.mu.Unlock()
 	c.period = d
 	return nil
+}
+
+func TestBufferPool(t *testing.T) {
+	pool := BufferPool()
+	if pool != BufferPool() {
+		t.Fatal("BufferPool did not return the shared singleton")
+	}
+
+	buf := pool.Get()
+	if len(buf) != 0 || cap(buf) != BufferSize {
+		t.Fatalf("Get() = len %d cap %d, want len 0 cap %d", len(buf), cap(buf), BufferSize)
+	}
+	buf = append(buf, "hello"...)
+	pool.Put(buf)
+
+	pool.Put(make([]byte, 16))
+	pool.Put(nil)
+
+	allocs := testing.AllocsPerRun(100, func() {
+		b := pool.Get()
+		pool.Put(b)
+	})
+	if allocs != 0 {
+		t.Fatalf("BufferPool Get/Put allocs = %v, want 0", allocs)
+	}
+}
+
+func TestPendingPackets(t *testing.T) {
+	var q PendingPackets
+	if q.Len() != 0 || q.Bytes() != 0 || q.Take() != nil {
+		t.Fatalf("zero queue = (%d, %d, %v), want (0, 0, nil)", q.Len(), q.Bytes(), q.Take())
+	}
+
+	src := []byte("alpha")
+	if !q.Enqueue(src, 2, 10) {
+		t.Fatal("first Enqueue failed")
+	}
+	src[0] = 'X'
+
+	if !q.Enqueue([]byte("beta"), 2, 10) {
+		t.Fatal("second Enqueue failed")
+	}
+	if q.Enqueue([]byte("c"), 2, 10) {
+		t.Fatal("Enqueue exceeded maxPackets")
+	}
+	if q.Len() != 2 || q.Bytes() != 9 {
+		t.Fatalf("queue = (%d, %d), want (2, 9)", q.Len(), q.Bytes())
+	}
+
+	got := q.Take()
+	if q.Len() != 0 || q.Bytes() != 0 {
+		t.Fatalf("queue after Take = (%d, %d), want (0, 0)", q.Len(), q.Bytes())
+	}
+	if len(got) != 2 || !bytes.Equal(got[0], []byte("alpha")) || !bytes.Equal(got[1], []byte("beta")) {
+		t.Fatalf("Take() = %q, want [alpha beta]", got)
+	}
+
+	if q.Enqueue([]byte("12345"), 4, 4) {
+		t.Fatal("Enqueue exceeded maxBytes")
+	}
+	if q.Enqueue([]byte("a"), 0, 10) || q.Enqueue([]byte("a"), 2, -1) {
+		t.Fatal("Enqueue accepted non-positive limits")
+	}
+	if !q.Enqueue([]byte("1234"), 4, 4) {
+		t.Fatal("Enqueue at exact maxBytes failed")
+	}
+	if q.Enqueue([]byte("5"), 4, 4) {
+		t.Fatal("Enqueue past exact maxBytes succeeded")
+	}
+	q.Clear()
+	if q.Len() != 0 || q.Bytes() != 0 || q.Take() != nil {
+		t.Fatalf("queue after Clear = (%d, %d), want (0, 0)", q.Len(), q.Bytes())
+	}
+
+	q.Enqueue([]byte("one"), 4, 16)
+	q.Enqueue([]byte("two"), 4, 16)
+	if !q.dropFirst() || q.Len() != 1 || q.Bytes() != 3 {
+		t.Fatalf("after dropFirst = (%d, %d), want (1, 3)", q.Len(), q.Bytes())
+	}
+	q.prepend([][]byte{[]byte("zero")})
+	if q.Len() != 2 || q.Bytes() != 7 {
+		t.Fatalf("after prepend = (%d, %d), want (2, 7)", q.Len(), q.Bytes())
+	}
+	got = q.Take()
+	if len(got) != 2 || !bytes.Equal(got[0], []byte("zero")) || !bytes.Equal(got[1], []byte("two")) {
+		t.Fatalf("after prepend Take() = %q, want [zero two]", got)
+	}
+}
+
+func TestIsTimeoutError(t *testing.T) {
+	if IsTimeoutError(nil) {
+		t.Fatal("nil reported as timeout")
+	}
+	if IsTimeoutError(errDeadlineBoom) {
+		t.Fatal("plain error reported as timeout")
+	}
+	if !IsTimeoutError(os.ErrDeadlineExceeded) {
+		t.Fatal("os.ErrDeadlineExceeded not reported as timeout")
+	}
+	if !IsTimeoutError(fmt.Errorf("wrapped: %w", os.ErrDeadlineExceeded)) {
+		t.Fatal("wrapped os.ErrDeadlineExceeded not reported as timeout")
+	}
+	if !IsTimeoutError(&net.OpError{Op: "read", Net: "udp", Err: backendTimeoutError{}}) {
+		t.Fatal("net.Error timeout not reported as timeout")
+	}
 }

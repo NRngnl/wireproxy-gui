@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 
@@ -17,9 +18,10 @@ import (
 	"github.com/NRngnl/wireproxy-gui/internal/svcinstall"
 )
 
-func newTestHost(profiles ...profile.Profile) (*host, *fakeApplication) {
+func newTestHost(t *testing.T, profiles ...profile.Profile) (*host, *fakeApplication) {
+	t.Helper()
 	core := newFakeApplication(profiles...)
-	return &host{w: &workbench{core: core}, ctx: context.Background()}, core
+	return &host{w: &workbench{core: core}, ctx: t.Context()}, core
 }
 
 func requireMenuItem(t *testing.T, menu *mygo.Menu, label string) *mygo.MenuItem {
@@ -49,7 +51,7 @@ func requireChild(t *testing.T, parent *mygo.MenuItem, label string, disabled bo
 func TestTrayMenuShowsProfileSubmenusWithInfoAndActions(t *testing.T) {
 	office := profile.New("office", sampleWireGuardConfig, 1080)
 	home := profile.New("home", sampleWireGuardConfig, 1081)
-	d, core := newTestHost(office, home)
+	d, core := newTestHost(t, office, home)
 	core.statuses[office.ID] = application.StatusRunning
 	menu := d.trayMenu()
 	officeItem := requireMenuItem(t, menu, "office")
@@ -65,12 +67,12 @@ func TestTrayMenuShowsProfileSubmenusWithInfoAndActions(t *testing.T) {
 func TestTrayMenuShowsTailscaleProfileDetail(t *testing.T) {
 	item := profile.NewTailscale("tailnet", 1080)
 	item.TailscaleConfig.Hostname = "proxy-node"
-	d, _ := newTestHost(item)
+	d, _ := newTestHost(t, item)
 	requireChild(t, requireMenuItem(t, d.trayMenu(), "tailnet"), "Tailscale node: proxy-node", true)
 }
 
 func TestServiceItemFollowsInstallerState(t *testing.T) {
-	d, _ := newTestHost()
+	d, _ := newTestHost(t)
 	d.svc = &fakeInstaller{supported: false}
 	if !d.serviceItem().Disabled {
 		t.Fatal("unsupported installer should disable the item")
@@ -101,7 +103,6 @@ func TestExportProfilesToPathRestrictsExistingFilePermissions(t *testing.T) {
 	}
 }
 
-// fakeInstaller is a test double for svcinstall.Installer.
 type fakeInstaller struct {
 	mu sync.Mutex
 
@@ -171,7 +172,7 @@ func newFakeApplication(profiles ...profile.Profile) *fakeApplication {
 	}
 	return &fakeApplication{
 		changes:  make(chan application.Change, 32),
-		profiles: append([]profile.Profile(nil), profiles...),
+		profiles: slices.Clone(profiles),
 		statuses: statuses,
 		logs:     map[string][]application.LogEntry{},
 		locked:   map[string]bool{},
@@ -183,16 +184,18 @@ func (f *fakeApplication) Changes() <-chan application.Change { return f.changes
 func (f *fakeApplication) Profiles() []profile.Profile {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]profile.Profile(nil), f.profiles...)
+	return slices.Clone(f.profiles)
+}
+
+func (f *fakeApplication) indexLocked(id string) int {
+	return slices.IndexFunc(f.profiles, func(item profile.Profile) bool { return item.ID == id })
 }
 
 func (f *fakeApplication) Profile(id string) (profile.Profile, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for _, item := range f.profiles {
-		if item.ID == id {
-			return item, true
-		}
+	if i := f.indexLocked(id); i >= 0 {
+		return f.profiles[i], true
 	}
 	return profile.Profile{}, false
 }
@@ -209,7 +212,7 @@ func (f *fakeApplication) Status(id string) application.Status {
 func (f *fakeApplication) Logs(id string) []application.LogEntry {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]application.LogEntry(nil), f.logs[id]...)
+	return slices.Clone(f.logs[id])
 }
 
 func (f *fakeApplication) RuntimeLocked(id string) bool {
@@ -234,11 +237,9 @@ func (f *fakeApplication) Save(item profile.Profile) (application.SaveResult, er
 	if f.saveErr != nil {
 		return application.SaveResult{}, f.saveErr
 	}
-	for index := range f.profiles {
-		if f.profiles[index].ID == item.ID {
-			f.profiles[index] = item
-			return application.SaveResult{Changed: true}, nil
-		}
+	if i := f.indexLocked(item.ID); i >= 0 {
+		f.profiles[i] = item
+		return application.SaveResult{Changed: true}, nil
 	}
 	return application.SaveResult{}, application.ErrProfileNotFound
 }
@@ -246,11 +247,9 @@ func (f *fakeApplication) Save(item profile.Profile) (application.SaveResult, er
 func (f *fakeApplication) Delete(id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for index := range f.profiles {
-		if f.profiles[index].ID == id {
-			f.profiles = append(f.profiles[:index], f.profiles[index+1:]...)
-			return nil
-		}
+	if i := f.indexLocked(id); i >= 0 {
+		f.profiles = slices.Delete(f.profiles, i, i+1)
+		return nil
 	}
 	return application.ErrProfileNotFound
 }
@@ -260,7 +259,7 @@ func (f *fakeApplication) Import(fileName string, data []byte) ([]profile.Profil
 	defer f.mu.Unlock()
 	f.importCalls++
 	f.importFileName = fileName
-	f.importData = append([]byte(nil), data...)
+	f.importData = slices.Clone(data)
 	if f.importErr != nil {
 		return nil, f.importErr
 	}
@@ -268,12 +267,12 @@ func (f *fakeApplication) Import(fileName string, data []byte) ([]profile.Profil
 	for _, item := range f.importResult {
 		f.statuses[item.ID] = application.StatusStopped
 	}
-	return append([]profile.Profile(nil), f.importResult...), nil
+	return slices.Clone(f.importResult), nil
 }
 
 func (f *fakeApplication) Export(ids []string) ([]byte, error) {
-	f.exportIDs = append([]string(nil), ids...)
-	return append([]byte(nil), f.exportData...), f.exportErr
+	f.exportIDs = slices.Clone(ids)
+	return slices.Clone(f.exportData), f.exportErr
 }
 
 func (*fakeApplication) Connect(string) error                 { return nil }
@@ -286,7 +285,7 @@ func (*fakeApplication) DisconnectAll()                       {}
 func (*fakeApplication) Logout(context.Context, string) error { return nil }
 
 func (f *fakeApplication) ExitNodes(context.Context, string) ([]connection.ExitNode, error) {
-	return append([]connection.ExitNode(nil), f.exitNodes...), f.exitNodesErr
+	return slices.Clone(f.exitNodes), f.exitNodesErr
 }
 
 func (f *fakeApplication) Shutdown(context.Context) error {

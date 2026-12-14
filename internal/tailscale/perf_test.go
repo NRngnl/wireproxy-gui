@@ -95,7 +95,7 @@ func newBenchPeerView(b *testing.B, status *ipnstate.Status) (*peerView, *benchW
 	b.Helper()
 	client := &countingStatusClient{status: status}
 	node := &benchWatchNode{initial: make(chan func(*ipnstate.Status), 1), conn: nopConn{}}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(b.Context())
 	view := newPeerView(ctx, node, client, nil)
 	(<-node.initial)(status)
 	b.Cleanup(func() {
@@ -108,7 +108,7 @@ func newBenchPeerView(b *testing.B, status *ipnstate.Status) (*peerView, *benchW
 func BenchmarkPeerViewResolve(b *testing.B) {
 	status := benchStatus(true)
 	view, _, _ := newBenchPeerView(b, status)
-	ctx := context.Background()
+	ctx := b.Context()
 	for _, host := range []string{"peer-150", "peer-150.tail.ts.net", "100.64.1.2", "192.0.2.77"} {
 		b.Run(host, func(b *testing.B) {
 			b.ReportAllocs()
@@ -135,7 +135,7 @@ func BenchmarkTargetPath(b *testing.B) {
 func BenchmarkDialTailnetKickBurst(b *testing.B) {
 	status := benchStatus(true)
 	view, node, client := newBenchPeerView(b, status)
-	ctx := context.Background()
+	ctx := b.Context()
 	before := client.calls.Load()
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -203,7 +203,7 @@ func BenchmarkRelayUDPForward(b *testing.B) {
 
 	runner := NewRunner()
 	rule := profile.PortForward{Protocol: profile.PortForwardUDP, TargetAddr: targetConn.LocalAddr().String()}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(b.Context())
 	done := make(chan struct{})
 	go func() {
 		runner.relayUDPForward(ctx, nil, fwdConn, rule, "bench", "bench")

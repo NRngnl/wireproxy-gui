@@ -1,6 +1,7 @@
 package socksconn
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -8,7 +9,6 @@ import (
 	"os"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -79,13 +79,12 @@ func classifyUDPError(err error) string {
 		}
 	}
 
-	netErr, ok := errors.AsType[net.Error](err)
-	if ok && netErr.Timeout() {
+	if IsTimeoutError(err) {
 		return "timeout"
 	}
 
 	switch {
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, os.ErrDeadlineExceeded), errors.Is(err, syscall.ETIMEDOUT):
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, syscall.ETIMEDOUT):
 		return "timeout"
 	case errors.Is(err, context.Canceled):
 		return "canceled"
@@ -322,10 +321,7 @@ func (r *udpErrorReporter) drainPendingLocked(now time.Time, force bool) []*udpF
 		}
 	}
 	slices.SortFunc(toEmit, func(a, b *udpFailureError) int {
-		if a.op != b.op {
-			return int(a.op) - int(b.op)
-		}
-		return strings.Compare(a.reason, b.reason)
+		return cmp.Or(cmp.Compare(a.op, b.op), cmp.Compare(a.reason, b.reason))
 	})
 	return toEmit
 }

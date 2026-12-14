@@ -25,7 +25,7 @@ func (w *workbench) section(c *ui.Context, tk *theme.Tokens, key, title, desc st
 }
 
 func (w *workbench) sectionInfo(c *ui.Context, tk *theme.Tokens, key, title, desc, info string, body func()) {
-	layout.Block(c.Key(key), layout.BlockProps{Variant: layout.BlockOutlined}).Padding(narrow2(w.density == 1 || (w.width > 0 && w.width < narrowBelow), 12, 20)).Gap(16).Children(func() {
+	layout.Block(c.Key(key), layout.BlockProps{Variant: layout.BlockOutlined}).Padding(narrow2(w.density == 1 || w.isNarrow(), 12, 20)).Gap(16).Children(func() {
 		ui.Column(c).Gap(2).Children(func() {
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, title).FontSize(tk.FontSizeLG).FontWeight(600).TextColor(tk.Text)

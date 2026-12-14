@@ -50,12 +50,7 @@ func (w *workbench) railMenu(c *ui.Context) {
 		action.StyleActionIcon(c, t, lucide.Ellipsis(), action.ActionIconProps{Active: w.moreOpen, Title: tr("All Profiles")}).Label(tr("All Profiles"))
 	}) {
 	case "connall":
-		d, sel := w.draft, w.frame.Selected
-		go func() {
-			if w.persist("Connect All", d, sel) {
-				w.report("Connect All", w.core.ConnectAll())
-			}
-		}()
+		w.persistAndRun("Connect All", w.core.ConnectAll)
 	case "discall":
 		w.core.DisconnectAll()
 	case "exportall":

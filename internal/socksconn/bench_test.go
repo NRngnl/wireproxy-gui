@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"runtime"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -263,7 +264,7 @@ func BenchmarkDialContext(b *testing.B) {
 type chanWriter chan []byte
 
 func (w chanWriter) Write(p []byte) (int, error) {
-	w <- append([]byte(nil), p...)
+	w <- slices.Clone(p)
 	return len(p), nil
 }
 
@@ -531,29 +532,6 @@ func BenchmarkIdleAssociateMemoryGvisor(b *testing.B) {
 	b.ReportMetric(heapPerTarget/float64(b.N), "heapB/target")
 }
 
-type benchSocksBufferPool struct {
-	pool sync.Pool
-}
-
-func newBenchSocksBufferPool() *benchSocksBufferPool {
-	return &benchSocksBufferPool{
-		pool: sync.Pool{
-			New: func() any { return new([BufferSize]byte) },
-		},
-	}
-}
-
-func (p *benchSocksBufferPool) Get() []byte {
-	return p.pool.Get().(*[BufferSize]byte)[:0]
-}
-
-func (p *benchSocksBufferPool) Put(b []byte) {
-	if cap(b) != BufferSize {
-		return
-	}
-	p.pool.Put((*[BufferSize]byte)(b[:BufferSize]))
-}
-
 func dialSocks5Connect(tb testing.TB, proxyAddr string, targetIP [4]byte, targetPort uint16) net.Conn {
 	tb.Helper()
 	var d net.Dialer
@@ -639,7 +617,7 @@ func benchmarkSocks5ConnectIdle(b *testing.B, useConnectHandler bool) {
 				socks5.WithDial(func(reqCtx context.Context, _, _ string) (net.Conn, error) {
 					return dialTarget(reqCtx)
 				}),
-				socks5.WithBufferPool(newBenchSocksBufferPool()),
+				socks5.WithBufferPool(BufferPool()),
 			)
 		}
 		serveDone := make(chan struct{})
@@ -802,7 +780,7 @@ func benchmarkSocks5ConnectThroughputMode(b *testing.B, useConnectHandler, useGv
 			socks5.WithDial(func(reqCtx context.Context, _, _ string) (net.Conn, error) {
 				return dialTarget(reqCtx)
 			}),
-			socks5.WithBufferPool(newBenchSocksBufferPool()),
+			socks5.WithBufferPool(BufferPool()),
 		)
 	}
 	serveDone := make(chan struct{})

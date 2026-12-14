@@ -9,6 +9,25 @@ import (
 	"syscall"
 )
 
+func readNonBlockingFD(fd uintptr, buf []byte) (int, bool, error) {
+	if fd > math.MaxInt {
+		return 0, false, syscall.EBADF
+	}
+	for {
+		n, err := syscall.Read(int(fd), buf)
+		if err == nil {
+			return n, false, nil
+		}
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
+			return 0, true, nil
+		}
+		return 0, false, err
+	}
+}
+
 func copyFromOS(dst, src *Conn, rawConn syscall.RawConn) {
 	rw := newRelayWriter(dst)
 	defer rw.close()
@@ -24,33 +43,17 @@ func copyFromOS(dst, src *Conn, rawConn syscall.RawConn) {
 	}()
 
 	readFn := func(fd uintptr) bool {
-		if fd > math.MaxInt {
-			n = 0
-			readErr = syscall.EBADF
-			return true
-		}
 		if bufPtr == nil {
 			bufPtr = tcpBufferPool.Get().(*[]byte)
 		}
-		for {
-			rn, err := syscall.Read(int(fd), *bufPtr)
-			if errors.Is(err, syscall.EINTR) {
-				continue
-			}
-			if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
-				tcpBufferPool.Put(bufPtr)
-				bufPtr = nil
-				return false
-			}
-			if err != nil {
-				n = 0
-				readErr = err
-				return true
-			}
-			n = rn
-			readErr = nil
-			return true
+		rn, again, err := readNonBlockingFD(fd, *bufPtr)
+		if again {
+			tcpBufferPool.Put(bufPtr)
+			bufPtr = nil
+			return false
 		}
+		n, readErr = rn, err
+		return true
 	}
 
 	for {
@@ -61,11 +64,9 @@ func copyFromOS(dst, src *Conn, rawConn syscall.RawConn) {
 
 		rawErr := rawConn.Read(readFn)
 		if rawErr != nil {
-			if isTimeoutError(rawErr) {
-				retry, retryErr := src.idle.retryReadDeadline(src.Conn)
-				if retryErr == nil && retry {
-					continue
-				}
+			retry, retryErr := src.idle.shouldRetryRead(src.Conn, rawErr)
+			if retryErr == nil && retry {
+				continue
 			}
 			return
 		}
@@ -104,34 +105,18 @@ func readOSUDPReplies(
 	}()
 
 	readFn := func(fd uintptr) bool {
-		if fd > math.MaxInt {
-			n = 0
-			readErr = syscall.EBADF
-			return true
-		}
 		if bufPtr == nil {
 			bufPtr = udpBufferPool.Get().(*[]byte)
 			copy((*bufPtr)[:hdrLen], headerCopy)
 		}
-		for {
-			rn, err := syscall.Read(int(fd), (*bufPtr)[hdrLen:])
-			if errors.Is(err, syscall.EINTR) {
-				continue
-			}
-			if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
-				udpBufferPool.Put(bufPtr)
-				bufPtr = nil
-				return false
-			}
-			if err != nil {
-				n = 0
-				readErr = err
-				return true
-			}
-			n = rn
-			readErr = nil
-			return true
+		rn, again, err := readNonBlockingFD(fd, (*bufPtr)[hdrLen:])
+		if again {
+			udpBufferPool.Put(bufPtr)
+			bufPtr = nil
+			return false
 		}
+		n, readErr = rn, err
+		return true
 	}
 
 	for {
@@ -148,19 +133,11 @@ func readOSUDPReplies(
 		rawErr := rawConn.Read(readFn)
 		if rawErr != nil {
 			if udpConn != nil {
-				nowNs := udpConn.idle.elapsedNs()
-				if deadlineNs != 0 && nowNs >= deadlineNs && isTimeoutError(rawErr) {
-					retry, retryErr := udpConn.idle.retryReadDeadline(udpConn.Conn)
-					if retryErr != nil {
-						onReadErr(retryErr)
-						return
-					}
-					if retry {
-						continue
-					}
-					onReadErr(normalizeUDPIdleTimeout(rawErr))
-					return
+				retry, err := udpConn.handleReadTimeout(deadlineNs, rawErr)
+				if retry {
+					continue
 				}
+				rawErr = err
 			}
 			onReadErr(rawErr)
 			return

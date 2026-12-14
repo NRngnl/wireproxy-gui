@@ -20,7 +20,6 @@ import (
 	socks5 "github.com/things-go/go-socks5"
 	upstream "github.com/windtf/wireproxy"
 	"golang.zx2c4.com/wireguard/device"
-	"golang.zx2c4.com/wireguard/tun"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 )
 
@@ -51,18 +50,16 @@ type tunnel struct {
 	dns           *dnsCache
 }
 
-func (t *tunnel) hasIPv4() bool {
-	if t == nil {
-		return false
+func addrFamilies(addrs []netip.Addr) (hasV4, hasV6 bool) {
+	for _, addr := range addrs {
+		ip := addr.Unmap()
+		if ip.Is4() {
+			hasV4 = true
+		} else if ip.Is6() {
+			hasV6 = true
+		}
 	}
-	return tunnelHasIPv4(t.conf)
-}
-
-func (t *tunnel) hasIPv6() bool {
-	if t == nil {
-		return false
-	}
-	return tunnelHasIPv6(t.conf)
+	return hasV4, hasV6
 }
 
 func (t *tunnel) preferIPv6() bool {
@@ -138,10 +135,6 @@ func NewRunner() *Runner {
 	return r
 }
 
-func createTunnelDevice(localAddresses, dnsServers []netip.Addr, mtu int) (tun.Device, tunnelNet, error) {
-	return createFastNetTUN(localAddresses, dnsServers, mtu)
-}
-
 func startWireguardTunnel(conf *upstream.Configuration, logLevel int) (*tunnel, error) {
 	deviceConf := conf.Device
 	setting, err := upstream.CreateIPCRequest(deviceConf)
@@ -149,7 +142,7 @@ func startWireguardTunnel(conf *upstream.Configuration, logLevel int) (*tunnel, 
 		return nil, err
 	}
 
-	tunDev, tnet, err := createTunnelDevice(setting.DeviceAddr, setting.DNS, setting.MTU)
+	tunDev, tnet, err := createFastNetTUN(setting.DeviceAddr, setting.DNS, setting.MTU)
 	if err != nil {
 		return nil, err
 	}
@@ -174,16 +167,7 @@ func startWireguardTunnel(conf *upstream.Configuration, logLevel int) (*tunnel, 
 		resolveConf.ResolveStrategy = conf.Resolve.ResolveStrategy
 	}
 	if resolveConf.ResolveStrategy == "auto" {
-		hasV4 := false
-		hasV6 := false
-		for _, addr := range setting.DeviceAddr {
-			if addr.Is4() {
-				hasV4 = true
-			}
-			if addr.Is6() && !addr.Is4In6() {
-				hasV6 = true
-			}
-		}
+		hasV4, hasV6 := addrFamilies(setting.DeviceAddr)
 		if hasV4 && !hasV6 {
 			resolveConf.ResolveStrategy = "ipv4"
 		} else {
@@ -223,9 +207,7 @@ func dialAddrPort(ctx context.Context, tnet tunnelNet, network string, addr neti
 	if err != nil {
 		return nil, err
 	}
-	if addr.Addr().Is4In6() {
-		addr = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
-	}
+	addr = socksconn.NormalizeAddrPort(addr)
 	switch network {
 	case "tcp", "tcp4", "tcp6":
 		if (network == "tcp4" && !addr.Addr().Is4()) || (network == "tcp6" && !addr.Addr().Is6()) {
@@ -267,12 +249,13 @@ func resolveTunnelHost(ctx context.Context, tun *tunnel, name string) (netip.Add
 		return lookupSystemDNS(ctx, name, prefer6)
 	}
 	var servers []netip.Addr
+	var hasV4, hasV6 bool
 	if tun.conf != nil {
 		servers = tun.conf.DNS
+		hasV4, hasV6 = addrFamilies(tun.conf.Endpoint)
 	}
-	ipv6Usable := tun.hasIPv6()
-	ipv4Usable := tun.hasIPv4() || !ipv6Usable
-	return lookupTunnelStrategy(ctx, tun.net, servers, name, ipv4Usable, ipv6Usable, prefer6)
+	ipv4Usable := hasV4 || !hasV6
+	return lookupTunnelStrategy(ctx, tun.net, servers, name, ipv4Usable, hasV6, prefer6)
 }
 
 func (r *Runner) newTunnelDNSCache(ctx context.Context, tun *tunnel, timeout time.Duration) *dnsCache {
@@ -290,11 +273,14 @@ func (r *Runner) ForwardChanges() *connection.Signal {
 	return r.forwardChanges
 }
 
-func (r *Runner) Running(profileID string) bool {
+func (r *Runner) process(profileID string) *process {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	_, ok := r.procs[profileID]
-	return ok
+	return r.procs[profileID]
+}
+
+func (r *Runner) Running(profileID string) bool {
+	return r.process(profileID) != nil
 }
 
 func (r *Runner) ExitNodes(context.Context, string) ([]connection.ExitNode, error) {
@@ -405,10 +391,8 @@ func (r *Runner) Start(ctx context.Context, p profile.Profile) error {
 }
 
 func (r *Runner) Stop(profileID string) bool {
-	r.mu.Lock()
-	proc, ok := r.procs[profileID]
-	r.mu.Unlock()
-	if !ok {
+	proc := r.process(profileID)
+	if proc == nil {
 		return false
 	}
 	proc.close()
@@ -416,18 +400,11 @@ func (r *Runner) Stop(profileID string) bool {
 }
 
 func (r *Runner) StopAll() {
-	procs := r.processes()
-	for _, proc := range procs {
-		proc.close()
-	}
+	r.stopAll()
 }
 
 func (r *Runner) StopAllAndWait(ctx context.Context) error {
-	procs := r.processes()
-	for _, proc := range procs {
-		proc.close()
-	}
-	for _, proc := range procs {
+	for _, proc := range r.stopAll() {
 		select {
 		case <-proc.done:
 		case <-ctx.Done():
@@ -435,6 +412,14 @@ func (r *Runner) StopAllAndWait(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func (r *Runner) stopAll() []*process {
+	procs := r.processes()
+	for _, proc := range procs {
+		proc.close()
+	}
+	return procs
 }
 
 func (r *Runner) processes() []*process {
@@ -515,12 +500,7 @@ func (r *Runner) runSocks5(ctx context.Context, p profile.Profile, config *upstr
 			defer assocWG.Done()
 			return assocHandle(reqCtx, writer, request)
 		}),
-		socks5.WithAssociateMiddleware(func(_ context.Context, writer io.Writer, _ *socks5.Request) error {
-			if c, ok := writer.(interface{ ClearIdleTimeout() error }); ok {
-				return c.ClearIdleTimeout()
-			}
-			return nil
-		}),
+		socks5.WithAssociateMiddleware(socksconn.ClearIdleTimeoutMiddleware),
 		socks5.WithBindMiddleware(func(reqCtx context.Context, _ io.Writer, _ *socks5.Request) error {
 			if resolveCancel, ok := reqCtx.Value(resolveCancelKey{}).(context.CancelFunc); ok {
 				resolveCancel()
@@ -533,30 +513,9 @@ func (r *Runner) runSocks5(ctx context.Context, p profile.Profile, config *upstr
 			cache:     cache,
 		}),
 		socks5.WithAuthMethods(authMethods),
-		socks5.WithBufferPool(sharedSocksBufferPool),
+		socks5.WithBufferPool(socksconn.BufferPool()),
 	)
 	return server.Serve(wrappedLn)
-}
-
-type socksBufferPool struct {
-	pool sync.Pool
-}
-
-var sharedSocksBufferPool = &socksBufferPool{
-	pool: sync.Pool{
-		New: func() any { return new([socksconn.BufferSize]byte) },
-	},
-}
-
-func (p *socksBufferPool) Get() []byte {
-	return p.pool.Get().(*[socksconn.BufferSize]byte)[:0]
-}
-
-func (p *socksBufferPool) Put(buf []byte) {
-	if cap(buf) != socksconn.BufferSize {
-		return
-	}
-	p.pool.Put((*[socksconn.BufferSize]byte)(buf[:cap(buf)]))
 }
 
 type resolveCancelKey struct{}
@@ -815,11 +774,15 @@ func stripSection(text, sectionName string) string {
 }
 
 func sectionHeaderName(trimmed string) (string, bool) {
-	if !strings.HasPrefix(trimmed, "[") || !strings.Contains(trimmed, "]") {
+	rest, ok := strings.CutPrefix(trimmed, "[")
+	if !ok {
 		return "", false
 	}
-	end := strings.Index(trimmed, "]")
-	return strings.ToLower(strings.TrimSpace(trimmed[1:end])), true
+	name, _, ok := strings.Cut(rest, "]")
+	if !ok {
+		return "", false
+	}
+	return strings.ToLower(strings.TrimSpace(name)), true
 }
 
 func findSocks5Config(conf *upstream.Configuration) (*upstream.Socks5Config, error) {

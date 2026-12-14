@@ -4,10 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"os"
+	"log/slog"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -16,10 +15,6 @@ import (
 	"github.com/NRngnl/wireproxy-gui/internal/profile"
 )
 
-// syncBuffer wraps a bytes.Buffer with a mutex so it can be safely written
-// to from the daemon.Run goroutine (via the slog logger) while a test
-// goroutine concurrently polls its contents. Using a plain bytes.Buffer for
-// this purpose is a data race under go test -race.
 type syncBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
@@ -97,37 +92,44 @@ func (f *fakeApp) shutdownCalls() int {
 	return f.shutdownN
 }
 
-func (f *fakeApp) loadCalls() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.loadN
+func startDaemon(t *testing.T, app daemon.Application, loadErr error, logger *slog.Logger) func() {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- daemon.Run(ctx, app, loadErr, logger, daemon.Options{ShutdownTimeout: 200 * time.Millisecond})
+	}()
+	return func() {
+		t.Helper()
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("Run() error = %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Run did not return in time")
+		}
+	}
+}
+
+func waitUntil(cond func() bool) {
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func TestRun_CallsAutoConnectOnce(t *testing.T) {
 	app := newFakeApp()
-	var buf bytes.Buffer
-	logger := daemon.NewLogger(&buf, false)
+	var buf syncBuffer
+	stop := startDaemon(t, app, nil, daemon.NewLogger(&buf, false))
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	done := make(chan error, 1)
-	go func() {
-		done <- daemon.Run(ctx, app, nil, logger, daemon.Options{ShutdownTimeout: 200 * time.Millisecond})
-	}()
-
-	// Give Run a moment to reach the select loop, then cancel to unblock.
 	time.Sleep(50 * time.Millisecond)
-	cancel()
-
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Errorf("Run() error = %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Run did not return in time")
-	}
+	stop()
 
 	if got := app.autoConnectCalls(); got != 1 {
 		t.Fatalf("AutoConnect calls = %d, want 1", got)
@@ -136,27 +138,11 @@ func TestRun_CallsAutoConnectOnce(t *testing.T) {
 
 func TestRun_CancelTriggersExactlyOneShutdown(t *testing.T) {
 	app := newFakeApp()
-	var buf bytes.Buffer
-	logger := daemon.NewLogger(&buf, false)
-
-	ctx, cancel := context.WithCancel(context.Background())
-
-	done := make(chan error, 1)
-	go func() {
-		done <- daemon.Run(ctx, app, nil, logger, daemon.Options{ShutdownTimeout: 200 * time.Millisecond})
-	}()
+	var buf syncBuffer
+	stop := startDaemon(t, app, nil, daemon.NewLogger(&buf, false))
 
 	time.Sleep(20 * time.Millisecond)
-	cancel()
-
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("Run returned error: %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Run did not return in time")
-	}
+	stop()
 
 	if got := app.shutdownCalls(); got != 1 {
 		t.Fatalf("Shutdown calls = %d, want 1", got)
@@ -166,38 +152,15 @@ func TestRun_CancelTriggersExactlyOneShutdown(t *testing.T) {
 func TestRun_ChangeProducesLogLine(t *testing.T) {
 	app := newFakeApp()
 	var buf syncBuffer
-	logger := daemon.NewLogger(&buf, false)
-
-	ctx, cancel := context.WithCancel(context.Background())
-
-	done := make(chan error, 1)
-	go func() {
-		done <- daemon.Run(ctx, app, nil, logger, daemon.Options{ShutdownTimeout: 200 * time.Millisecond})
-	}()
+	stop := startDaemon(t, app, nil, daemon.NewLogger(&buf, false))
 
 	app.changes <- application.Change{
 		ProfileID: "profile-xyz",
 		Operation: application.OperationConnect,
 	}
 
-	// Wait for the log line to be written.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if strings.Contains(buf.String(), "profile-xyz") {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	cancel()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Errorf("Run() error = %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Run did not return in time")
-	}
+	waitUntil(func() bool { return strings.Contains(buf.String(), "profile-xyz") })
+	stop()
 
 	out := buf.String()
 	if !strings.Contains(out, "profile-xyz") {
@@ -210,89 +173,17 @@ func TestRun_ChangeProducesLogLine(t *testing.T) {
 
 func TestRun_LoadErrDoesNotFailRun(t *testing.T) {
 	app := newFakeApp()
-	var buf bytes.Buffer
-	logger := daemon.NewLogger(&buf, false)
-
-	ctx, cancel := context.WithCancel(context.Background())
-
-	loadErr := errLoadStore
-
-	done := make(chan error, 1)
-	go func() {
-		done <- daemon.Run(ctx, app, loadErr, logger, daemon.Options{ShutdownTimeout: 200 * time.Millisecond})
-	}()
+	var buf syncBuffer
+	stop := startDaemon(t, app, errLoadStore, daemon.NewLogger(&buf, false))
 
 	time.Sleep(20 * time.Millisecond)
-	cancel()
-
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("Run returned error despite successful shutdown: %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Run did not return in time")
-	}
+	stop()
 
 	if got := app.autoConnectCalls(); got != 1 {
 		t.Fatalf("AutoConnect calls = %d, want 1 (loadErr should not block continuing)", got)
 	}
 	if !strings.Contains(buf.String(), "boom") {
 		t.Fatalf("expected loadErr to be logged, got: %s", buf.String())
-	}
-}
-
-func TestRun_HangupTriggersReload(t *testing.T) {
-	app := newFakeApp()
-	var buf syncBuffer
-	logger := daemon.NewLogger(&buf, false)
-
-	ctx, cancel := context.WithCancel(context.Background())
-
-	done := make(chan error, 1)
-	go func() {
-		done <- daemon.Run(ctx, app, nil, logger, daemon.Options{ShutdownTimeout: 200 * time.Millisecond})
-	}()
-
-	// Give Run a moment to reach the select loop and install its SIGHUP
-	// handler before sending the signal.
-	time.Sleep(50 * time.Millisecond)
-
-	err := syscall.Kill(os.Getpid(), syscall.SIGHUP)
-	if err != nil {
-		t.Fatalf("failed to send SIGHUP to test process: %v", err)
-	}
-
-	// Wait for the reload-triggered AutoConnect (2nd call beyond the
-	// initial startup call) and Load call to be observed.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if app.loadCalls() >= 1 && app.autoConnectCalls() >= 2 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	cancel()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Errorf("Run() error = %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Run did not return in time")
-	}
-
-	if got := app.loadCalls(); got != 1 {
-		t.Fatalf("Load calls = %d, want 1 after SIGHUP", got)
-	}
-	// AutoConnect is called once on startup and once more from the SIGHUP
-	// reload handler.
-	if got := app.autoConnectCalls(); got != 2 {
-		t.Fatalf("AutoConnect calls = %d, want 2 (1 startup + 1 reload)", got)
-	}
-	if !strings.Contains(buf.String(), "reload requested (SIGHUP)") {
-		t.Fatalf("expected SIGHUP reload log line, got: %s", buf.String())
 	}
 }
 

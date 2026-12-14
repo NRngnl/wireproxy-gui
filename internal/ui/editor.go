@@ -81,6 +81,15 @@ func (w *workbench) persist(title string, d draft, sel *selectedProfile) bool {
 	return true
 }
 
+func (w *workbench) persistAndRun(title string, fn func() error) {
+	d, sel := w.draft, w.frame.Selected
+	go func() {
+		if w.persist(title, d, sel) {
+			w.report(title, fn())
+		}
+	}()
+}
+
 func (w *workbench) save() {
 	if w.persist("Save profile", w.draft, w.frame.Selected) {
 		w.say(tr("Saved"))
@@ -88,13 +97,8 @@ func (w *workbench) save() {
 }
 
 func (w *workbench) say(msg string) {
-	w.window.Update(func() { w.info, w.infoShut = msg, false })
-	w.selectProfile(w.selectedIDString())
-}
-
-func (w *workbench) selectedIDString() string {
-	id, _ := w.selectedID.Load().(string)
-	return id
+	w.window.Update(func() { w.setInfo(msg) })
+	w.selectProfile(w.selectedProfileID())
 }
 
 func (w *workbench) add() {

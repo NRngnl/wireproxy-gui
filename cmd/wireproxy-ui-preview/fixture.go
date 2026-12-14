@@ -62,9 +62,9 @@ func newFixture(name string) *fixture {
 		f.logs[office.ID] = []application.LogEntry{{At: now, Message: "dial udp 198.51.100.7:51820: i/o timeout"}}
 		f.profiles[0], f.profiles[1] = office, home
 	case "logs":
-		var entries []application.LogEntry
-		for i := range 300 {
-			entries = append(entries, application.LogEntry{At: now.Add(time.Duration(i) * time.Second), Message: fmt.Sprintf("handshake %d with peer 203.0.113.%d completed", i, i%250)})
+		entries := make([]application.LogEntry, 300)
+		for i := range entries {
+			entries[i] = application.LogEntry{At: now.Add(time.Duration(i) * time.Second), Message: fmt.Sprintf("handshake %d with peer 203.0.113.%d completed", i, i%250)}
 		}
 		f.logs[home.ID] = entries
 	}
@@ -79,12 +79,13 @@ func (f *fixture) poke() {
 }
 
 func (f *fixture) Changes() <-chan application.Change { return f.changes }
-func (f *fixture) Profiles() []profile.Profile        { return append([]profile.Profile(nil), f.profiles...) }
+func (f *fixture) Profiles() []profile.Profile        { return slices.Clone(f.profiles) }
+func (f *fixture) index(id string) int {
+	return slices.IndexFunc(f.profiles, func(p profile.Profile) bool { return p.ID == id })
+}
 func (f *fixture) Profile(id string) (profile.Profile, bool) {
-	for _, p := range f.profiles {
-		if p.ID == id {
-			return p, true
-		}
+	if i := f.index(id); i >= 0 {
+		return f.profiles[i], true
 	}
 	return profile.Profile{}, false
 }
@@ -106,10 +107,8 @@ func (f *fixture) Add(name string) (profile.Profile, error) {
 	return p, nil
 }
 func (f *fixture) Save(p profile.Profile) (application.SaveResult, error) {
-	for i := range f.profiles {
-		if f.profiles[i].ID == p.ID {
-			f.profiles[i] = p
-		}
+	if i := f.index(p.ID); i >= 0 {
+		f.profiles[i] = p
 	}
 	f.poke()
 	return application.SaveResult{Changed: true}, nil
@@ -135,11 +134,9 @@ func (f *fixture) ConnectAll() error {
 }
 func (f *fixture) Login(id string) error { return f.setAuth(id, true) }
 func (f *fixture) setAuth(id string, on bool) error {
-	for i := range f.profiles {
-		if f.profiles[i].ID == id {
-			f.profiles[i].TailscaleConfig.Authenticated = on
-			f.profiles[i].TailscaleConfig.AuthKey = ""
-		}
+	if i := f.index(id); i >= 0 {
+		f.profiles[i].TailscaleConfig.Authenticated = on
+		f.profiles[i].TailscaleConfig.AuthKey = ""
 	}
 	f.poke()
 	return nil

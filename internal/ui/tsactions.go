@@ -3,20 +3,14 @@ package ui
 import (
 	"context"
 	"slices"
-	"strconv"
-	"strings"
 
 	"github.com/NRngnl/wireproxy-gui/internal/connection"
 	"github.com/NRngnl/wireproxy-gui/internal/profile"
 )
 
 func (w *workbench) login() {
-	id, d, sel := w.draft.ID, w.draft, w.frame.Selected
-	go func() {
-		if w.persist("Login to Tailscale", d, sel) {
-			w.report("Login to Tailscale", w.core.Login(id))
-		}
-	}()
+	id := w.draft.ID
+	w.persistAndRun("Login to Tailscale", func() error { return w.core.Login(id) })
 }
 
 func (w *workbench) logout() {
@@ -47,22 +41,19 @@ func (w *workbench) applyExitNodes(id string, seq int, nodes []connection.ExitNo
 	}
 	w.exitBusy = false
 	if err != nil {
-		w.notice, w.noticeShut = displayErrorText("Refresh exit nodes", err), false
+		w.setNotice("Refresh exit nodes", err)
 		return
 	}
 	w.exitNodes = nodes
 }
 
 func (w *workbench) addForward() {
-	port, err := strconv.Atoi(strings.TrimSpace(w.fwdPort))
-	if err != nil {
+	port, ok := parsePort(w.fwdPort)
+	var err error
+	if !ok {
 		err = profile.ErrPortForwardPortOutOfRange
 	}
-	proto := profile.PortForwardTCP
-	if w.fwdProto == 1 {
-		proto = profile.PortForwardUDP
-	}
-	next := append(slices.Clone(w.draft.Forwards), profile.PortForward{ListenPort: port, Protocol: proto, TargetAddr: w.fwdTarget})
+	next := append(slices.Clone(w.draft.Forwards), profile.PortForward{ListenPort: port, Protocol: forwardProtocol(w.fwdProto), TargetAddr: w.fwdTarget})
 	if err == nil {
 		cfg := profile.TailscaleConfig{PortForwards: next}
 		cfg.Normalize()

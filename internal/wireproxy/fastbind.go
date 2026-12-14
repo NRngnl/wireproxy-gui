@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"syscall"
 
+	"github.com/NRngnl/wireproxy-gui/internal/socksconn"
 	"golang.zx2c4.com/wireguard/conn"
 )
 
@@ -19,13 +20,6 @@ const (
 	fastBindMaxRetries       = 100
 	fastEndpointCacheEntries = 64
 )
-
-var udpSocketBufferLadder = [...]int{
-	7 << 20,
-	4 << 20,
-	2 << 20,
-	1 << 20,
-}
 
 func newFastBind() conn.Bind {
 	switch runtime.GOOS {
@@ -45,9 +39,7 @@ type fastEndpoint struct {
 var _ conn.Endpoint = (*fastEndpoint)(nil)
 
 func newFastEndpoint(ap netip.AddrPort) *fastEndpoint {
-	if ap.Addr().Is4In6() {
-		ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
-	}
+	ap = socksconn.NormalizeAddrPort(ap)
 	b, _ := ap.MarshalBinary()
 	return &fastEndpoint{
 		addrPort: ap,
@@ -75,9 +67,7 @@ type endpointCache struct {
 }
 
 func (c *endpointCache) get(ap netip.AddrPort) *fastEndpoint {
-	if ap.Addr().Is4In6() {
-		ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
-	}
+	ap = socksconn.NormalizeAddrPort(ap)
 	if ep := c.last.Load(); ep != nil && ep.addrPort == ap {
 		return ep
 	}
@@ -121,22 +111,6 @@ func newFastUDPBind() *fastUDPBind {
 	return &fastUDPBind{}
 }
 
-func tuneUDPSocketBuffers(c *net.UDPConn) {
-	if c == nil {
-		return
-	}
-	for _, size := range udpSocketBufferLadder {
-		if c.SetReadBuffer(size) == nil {
-			break
-		}
-	}
-	for _, size := range udpSocketBufferLadder {
-		if c.SetWriteBuffer(size) == nil {
-			break
-		}
-	}
-}
-
 func listenFastUDP(network string, port int) (*net.UDPConn, int, error) {
 	var lc net.ListenConfig
 	pc, err := lc.ListenPacket(context.Background(), network, ":"+strconv.Itoa(port))
@@ -148,7 +122,7 @@ func listenFastUDP(network string, port int) (*net.UDPConn, int, error) {
 		_ = pc.Close()
 		return nil, 0, syscall.EAFNOSUPPORT
 	}
-	tuneUDPSocketBuffers(udpConn)
+	socksconn.TuneUDPConn(udpConn)
 	uaddr, ok := udpConn.LocalAddr().(*net.UDPAddr)
 	if !ok {
 		_ = udpConn.Close()
@@ -204,11 +178,11 @@ func (b *fastUDPBind) Open(uport uint16) ([]conn.ReceiveFunc, uint16, error) {
 	var fns []conn.ReceiveFunc
 	if v4conn != nil {
 		b.v4.Store(v4conn)
-		fns = append(fns, b.makeReceiveIPv4(v4conn))
+		fns = append(fns, makeReceiveFastUDP(v4conn, &b.v4Eps))
 	}
 	if v6conn != nil {
 		b.v6.Store(v6conn)
-		fns = append(fns, b.makeReceiveIPv6(v6conn))
+		fns = append(fns, makeReceiveFastUDP(v6conn, &b.v6Eps))
 	}
 	if len(fns) == 0 {
 		return nil, 0, syscall.EAFNOSUPPORT
@@ -220,15 +194,9 @@ func (b *fastUDPBind) Open(uport uint16) ([]conn.ReceiveFunc, uint16, error) {
 	return fns, uint16(port), nil
 }
 
-func (b *fastUDPBind) makeReceiveIPv4(c *net.UDPConn) conn.ReceiveFunc {
+func makeReceiveFastUDP(c *net.UDPConn, cache *endpointCache) conn.ReceiveFunc {
 	return func(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
-		return receiveFastUDP(c, &b.v4Eps, bufs, sizes, eps)
-	}
-}
-
-func (b *fastUDPBind) makeReceiveIPv6(c *net.UDPConn) conn.ReceiveFunc {
-	return func(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
-		return receiveFastUDP(c, &b.v6Eps, bufs, sizes, eps)
+		return receiveFastUDP(c, cache, bufs, sizes, eps)
 	}
 }
 

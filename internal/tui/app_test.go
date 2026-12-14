@@ -11,9 +11,6 @@ import (
 	tea "charm.land/bubbletea/v2"
 )
 
-// shutdownTrackingApplication wraps fakeApplication and records whether
-// Shutdown was called, for asserting Run's shutdown behavior without
-// depending on a real internal/application.Service.
 type shutdownTrackingApplication struct {
 	*fakeApplication
 
@@ -30,14 +27,9 @@ func newShutdownTrackingApplication() *shutdownTrackingApplication {
 	return &shutdownTrackingApplication{fakeApplication: newFakeApplication(newTestProfile("alpha", 1080))}
 }
 
-// TestRunCallsShutdownOnQuit verifies that run() (the testable core of the
-// exported Run) calls core.Shutdown once the Bubble Tea program loop exits
-// after a normal quit.
 func TestRunCallsShutdownOnQuit(t *testing.T) {
 	app := newShutdownTrackingApplication()
 
-	// Feed a single 'q' keypress, which the model's Update maps to
-	// tea.Quit, so program.Run() returns promptly without a real TTY.
 	input := strings.NewReader("q")
 
 	done := make(chan error, 1)
@@ -59,9 +51,6 @@ func TestRunCallsShutdownOnQuit(t *testing.T) {
 	}
 }
 
-// TestRunCallsShutdownEvenWhenProgramRunErrors verifies that Shutdown is
-// still attempted, and its error surfaced, in the (rare) case
-// program.Run() itself succeeds but core.Shutdown fails.
 func TestRunReturnsShutdownErrorWhenRunSucceeds(t *testing.T) {
 	app := newShutdownTrackingApplication()
 	app.shutdownErr = errShutdownBoom
@@ -86,7 +75,7 @@ func TestRunReturnsShutdownErrorWhenRunSucceeds(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected run() to surface the Shutdown error")
 	}
-	if !contains(err.Error(), "shutdown boom") {
+	if !strings.Contains(err.Error(), "shutdown boom") {
 		t.Fatalf("expected error to mention shutdown failure, got: %v", err)
 	}
 }

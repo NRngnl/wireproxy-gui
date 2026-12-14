@@ -79,11 +79,20 @@ func localizedText(text string) string {
 	if text == "" {
 		return ""
 	}
-	lines := strings.Split(text, "\n")
-	for i, line := range lines {
-		lines[i] = localizedTextLine(line)
+	if !strings.Contains(text, "\n") {
+		return localizedTextLine(text)
 	}
-	return strings.Join(lines, "\n")
+	var b strings.Builder
+	b.Grow(len(text))
+	first := true
+	for line := range strings.SplitSeq(text, "\n") {
+		if !first {
+			b.WriteByte('\n')
+		}
+		first = false
+		b.WriteString(localizedTextLine(line))
+	}
+	return b.String()
 }
 
 func localizedTextLine(text string) string {
@@ -123,55 +132,12 @@ func localizedStructuredText(text string) (string, bool) {
 			}), true
 		}
 	}
-	if message, ok := strings.CutPrefix(text, "start embedded WireGuard engine: "); ok {
-		return tr("start embedded WireGuard engine: {{.Message}}", map[string]any{
-			"Message": localizedTextLine(message),
-		}), true
-	}
-	if message, ok := strings.CutPrefix(text, "start embedded Tailscale node: "); ok {
-		return tr("start embedded Tailscale node: {{.Message}}", map[string]any{
-			"Message": localizedTextLine(message),
-		}), true
-	}
-	if message, ok := strings.CutPrefix(text, "configure Tailscale exit node: "); ok {
-		return tr("configure Tailscale exit node: {{.Message}}", map[string]any{
-			"Message": localizedTextLine(message),
-		}), true
-	}
-	if message, ok := strings.CutPrefix(text, "update Tailscale exit node: "); ok {
-		return tr("update Tailscale exit node: {{.Message}}", map[string]any{
-			"Message": localizedTextLine(message),
-		}), true
-	}
-	if message, ok := strings.CutPrefix(text, "load profiles: "); ok {
-		return tr("load profiles: {{.Message}}", map[string]any{
-			"Message": localizedTextLine(message),
-		}), true
-	}
-	if message, ok := strings.CutPrefix(text, "save imported profiles: "); ok {
-		return tr("save imported profiles: {{.Message}}", map[string]any{
-			"Message": localizedTextLine(message),
-		}), true
-	}
-	if message, ok := strings.CutPrefix(text, "save authenticated Tailscale profile: "); ok {
-		return tr("save authenticated Tailscale profile: {{.Message}}", map[string]any{
-			"Message": localizedTextLine(message),
-		}), true
-	}
-	if message, ok := strings.CutPrefix(text, "restore Tailscale authentication state: "); ok {
-		return tr("restore Tailscale authentication state: {{.Message}}", map[string]any{
-			"Message": localizedTextLine(message),
-		}), true
-	}
-	if message, ok := strings.CutPrefix(text, "import WireGuard config: "); ok {
-		return tr("import WireGuard config: {{.Message}}", map[string]any{
-			"Message": localizedTextLine(message),
-		}), true
-	}
-	if message, ok := strings.CutPrefix(text, "wireproxy config validation failed: "); ok {
-		return tr("wireproxy config validation failed: {{.Message}}", map[string]any{
-			"Message": localizedTextLine(message),
-		}), true
+	for _, item := range localizedMessagePrefixes {
+		if message, ok := strings.CutPrefix(text, item.prefix); ok {
+			return tr(item.tmpl, map[string]any{
+				"Message": localizedTextLine(message),
+			}), true
+		}
 	}
 
 	var address, first, second string
@@ -234,8 +200,22 @@ var localizableErrors = []error{
 	connection.ErrInvalidProfileID,
 }
 
-// Adapter-specific failures are localized by stable boundary text so the UI
-// does not import concrete runtime adapters.
+var localizedMessagePrefixes = []struct {
+	prefix string
+	tmpl   string
+}{
+	{"start embedded WireGuard engine: ", "start embedded WireGuard engine: {{.Message}}"},
+	{"start embedded Tailscale node: ", "start embedded Tailscale node: {{.Message}}"},
+	{"configure Tailscale exit node: ", "configure Tailscale exit node: {{.Message}}"},
+	{"update Tailscale exit node: ", "update Tailscale exit node: {{.Message}}"},
+	{"load profiles: ", "load profiles: {{.Message}}"},
+	{"save imported profiles: ", "save imported profiles: {{.Message}}"},
+	{"save authenticated Tailscale profile: ", "save authenticated Tailscale profile: {{.Message}}"},
+	{"restore Tailscale authentication state: ", "restore Tailscale authentication state: {{.Message}}"},
+	{"import WireGuard config: ", "import WireGuard config: {{.Message}}"},
+	{"wireproxy config validation failed: ", "wireproxy config validation failed: {{.Message}}"},
+}
+
 var localizableMessages = []string{
 	"wireproxy config validation failed",
 	"wireproxy config does not contain a SOCKS5 listener",

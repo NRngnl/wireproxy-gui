@@ -175,18 +175,10 @@ func (rw *relayWriter) write(p []byte) error {
 			} else {
 				remaining, hasDeadline := rw.dst.idle.nextWriteWait(startNs)
 				var timeoutCh <-chan time.Time
-				if hasDeadline {
-					if remaining <= 0 {
-						return os.ErrDeadlineExceeded
-					}
-					if rw.timer == nil {
-						rw.timer = time.NewTimer(remaining)
-					} else {
-						rw.timer.Reset(remaining)
-					}
-					timeoutCh = rw.timer.C
-				} else if rw.timer != nil {
-					rw.timer.Stop()
+				var expired bool
+				rw.timer, timeoutCh, expired = armIdleTimer(rw.timer, remaining, hasDeadline)
+				if expired {
+					return os.ErrDeadlineExceeded
 				}
 
 				select {
@@ -269,21 +261,10 @@ func copyFromGvisor(dst, src *Conn, ep tcpip.Endpoint, wq *waiter.Queue) {
 		}
 
 		remaining, hasDeadline := src.idle.nextReadWait()
-		if hasDeadline {
-			if remaining <= 0 {
-				return
-			}
-			if timer == nil {
-				timer = time.NewTimer(remaining)
-			} else {
-				timer.Reset(remaining)
-			}
-			timeoutCh = timer.C
-		} else {
-			if timer != nil {
-				timer.Stop()
-			}
-			timeoutCh = nil
+		var expired bool
+		timer, timeoutCh, expired = armIdleTimer(timer, remaining, hasDeadline)
+		if expired {
+			return
 		}
 
 		select {
@@ -291,6 +272,24 @@ func copyFromGvisor(dst, src *Conn, ep tcpip.Endpoint, wq *waiter.Queue) {
 		case <-timeoutCh:
 		}
 	}
+}
+
+func armIdleTimer(timer *time.Timer, remaining time.Duration, hasDeadline bool) (*time.Timer, <-chan time.Time, bool) {
+	if !hasDeadline {
+		if timer != nil {
+			timer.Stop()
+		}
+		return timer, nil, false
+	}
+	if remaining <= 0 {
+		return timer, nil, true
+	}
+	if timer == nil {
+		timer = time.NewTimer(remaining)
+	} else {
+		timer.Reset(remaining)
+	}
+	return timer, timer.C, false
 }
 
 func closeWriteOrClose(wrapped *Conn) {

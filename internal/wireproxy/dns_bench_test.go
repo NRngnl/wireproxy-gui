@@ -91,7 +91,7 @@ func BenchmarkLookupTunnel(b *testing.B) {
 		b.SetParallelism(16)
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
-				_, err := lookup(context.Background(), "burst.example")
+				_, err := lookup(b.Context(), "burst.example")
 				if err != nil {
 					b.Error(err)
 					return
@@ -131,7 +131,7 @@ func BenchmarkBoundedResolver(b *testing.B) {
 		b.SetParallelism(16)
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
-				ctx, _, err := resolver.Resolve(context.Background(), "burst.example")
+				ctx, _, err := resolver.Resolve(b.Context(), "burst.example")
 				if err != nil {
 					b.Error(err)
 					return

@@ -27,12 +27,7 @@ func (s *Signal) forwardTo(parent *Signal) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.parent = parent
-	ids := make([]string, 0, len(s.pending))
-	for id := range s.pending {
-		ids = append(ids, id)
-	}
-	clear(s.pending)
-	return ids
+	return s.takeLocked()
 }
 
 // Mark records that profileID changed.
@@ -62,6 +57,10 @@ func (s *Signal) Ready() <-chan struct{} {
 func (s *Signal) Take() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.takeLocked()
+}
+
+func (s *Signal) takeLocked() []string {
 	ids := make([]string, 0, len(s.pending))
 	for id := range s.pending {
 		ids = append(ids, id)

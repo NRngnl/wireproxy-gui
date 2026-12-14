@@ -1,11 +1,13 @@
 package profilejson
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -128,7 +130,7 @@ func TestRepositoryRoundTripPreservesPortForwards(t *testing.T) {
 	if len(got) != 1 || !reflect.DeepEqual(got[0], item) {
 		t.Fatalf("PortForwards round trip = %#v, want %#v", got, item)
 	}
-	if !reflect.DeepEqual(got[0].TailscaleConfig.PortForwards, item.TailscaleConfig.PortForwards) {
+	if !slices.Equal(got[0].TailscaleConfig.PortForwards, item.TailscaleConfig.PortForwards) {
 		t.Fatalf("PortForwards = %#v, want %#v", got[0].TailscaleConfig.PortForwards, item.TailscaleConfig.PortForwards)
 	}
 }
@@ -221,7 +223,7 @@ func TestCodecEncodeExportClearsLocalTailscaleAuthentication(t *testing.T) {
 		t.Fatalf("export leaked local authentication state: %#v", stored.Profiles)
 	}
 	wantForwards := []storedPortForward{{ListenPort: 8080, Protocol: "tcp", TargetAddr: "192.168.1.10:8080"}}
-	if !reflect.DeepEqual(stored.Profiles[0].TailscaleConfig.PortForwards, wantForwards) {
+	if !slices.Equal(stored.Profiles[0].TailscaleConfig.PortForwards, wantForwards) {
 		t.Fatalf("export corrupted PortForwards: %#v, want %#v", stored.Profiles[0].TailscaleConfig.PortForwards, wantForwards)
 	}
 }
@@ -304,8 +306,6 @@ func TestRepositorySaveIsAtomicOnWriteFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Revoke write permission on the directory so os.CreateTemp fails
-	// before any temp file (and therefore no rename) can happen.
 	err = os.Chmod(dir, 0o500)
 	if err != nil {
 		t.Fatal(err)
@@ -320,7 +320,6 @@ func TestRepositorySaveIsAtomicOnWriteFailure(t *testing.T) {
 		t.Fatal("expected Save to fail while the store directory is read-only")
 	}
 
-	// Restore permissions before inspecting the directory contents.
 	err = os.Chmod(dir, 0o700)
 	if err != nil {
 		t.Fatal(err)
@@ -330,7 +329,7 @@ func TestRepositorySaveIsAtomicOnWriteFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(original, after) {
+	if !bytes.Equal(original, after) {
 		t.Fatalf("store file was modified by a failed Save: original=%q after=%q", original, after)
 	}
 
@@ -386,7 +385,7 @@ func TestLocalForwardsRoundTripAndOmitWhenEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(got[0].LocalForwards, item.LocalForwards) {
+	if !slices.Equal(got[0].LocalForwards, item.LocalForwards) {
 		t.Fatalf("LocalForwards = %#v, want %#v", got[0].LocalForwards, item.LocalForwards)
 	}
 	if !strings.Contains(string(data), `"local_forwards"`) {

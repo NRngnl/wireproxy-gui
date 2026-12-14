@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/NRngnl/wireproxy-gui/internal/socksconn"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -141,7 +142,7 @@ func queryTunnel(ctx context.Context, tnet tunnelNet, server netip.AddrPort, nam
 			_ = conn.SetReadDeadline(deadline)
 			n, err := conn.Read(buf[:])
 			if err != nil {
-				if ctx.Err() != nil || !isTimeout(err) {
+				if ctx.Err() != nil || !socksconn.IsTimeoutError(err) {
 					return netip.Addr{}, 0, ctxErrOr(ctx, err)
 				}
 				if !grace.IsZero() && !time.Now().Before(grace) {
@@ -244,11 +245,6 @@ func newQueryIDs() [2]uint16 {
 		ids[1] ^= 1
 	}
 	return ids
-}
-
-func isTimeout(err error) bool {
-	var netErr net.Error
-	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 func ctxErrOr(ctx context.Context, err error) error {

@@ -87,6 +87,30 @@ func (d *host) setHideDock(hide bool) {
 	d.w.report("Hide Dock Icon", d.prefs.save())
 }
 
+func trayStatusActive(status string) bool {
+	switch status {
+	case "starting", "running", "stopping":
+		return true
+	default:
+		return false
+	}
+}
+
+func trayStatusText(status string) string {
+	switch status {
+	case "running":
+		return tr("connected")
+	case "starting":
+		return tr("connecting")
+	case "stopping":
+		return tr("disconnecting")
+	case "error":
+		return tr("error")
+	default:
+		return tr("disconnected")
+	}
+}
+
 func (d *host) profileItem(p profile.Profile) *mygo.MenuItem {
 	core := d.w.core
 	status := string(core.Status(p.ID))
@@ -102,7 +126,6 @@ func (d *host) profileItem(p profile.Profile) *mygo.MenuItem {
 	}}
 }
 
-// serviceItem toggles the per-user login-time wireproxy-daemon service; it never needs elevation.
 func (d *host) serviceItem() *mygo.MenuItem {
 	switch {
 	case d.svc == nil || !d.svc.Supported():
@@ -128,7 +151,6 @@ func (d *host) install(opts svcinstall.Options) {
 	}
 }
 
-// runService runs one service action off the main thread and reports its outcome.
 func (d *host) runService(title, done string, action func(context.Context) error) error {
 	setBusy := func(b bool) { mygo.RunOnMain(func() { d.busy = b; d.refreshTray() }) }
 	setBusy(true)

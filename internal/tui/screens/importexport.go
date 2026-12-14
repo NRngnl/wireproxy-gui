@@ -52,14 +52,10 @@ func (p *PathPrompt) View() string {
 	return p.Message + "\n" + p.Input.View()
 }
 
-// importSource is the minimal Application surface ImportFromPath needs;
-// internal/application.Service satisfies it via its Import method.
 type importSource interface {
 	Import(fileName string, data []byte) ([]profile.Profile, error)
 }
 
-// exportSource is the minimal Application surface ExportToPath needs;
-// internal/application.Service satisfies it via its Export method.
 type exportSource interface {
 	Export(profileIDs []string) ([]byte, error)
 }

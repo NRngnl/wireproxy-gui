@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,7 +17,6 @@ import (
 	"github.com/NRngnl/wireproxy-gui/internal/svcinstall"
 )
 
-// fakeInstaller is a minimal test double for svcinstall.Installer.
 type fakeInstaller struct {
 	supported bool
 	status    svcinstall.Status
@@ -45,9 +45,6 @@ func (f *fakeInstaller) Uninstall(context.Context) error {
 	return f.uninstallErr
 }
 
-// fakeApplication is a minimal test double for tui.Application. It never
-// wires a real internal/application.Service so model tests stay isolated
-// from runtime and persistence behavior.
 type fakeApplication struct {
 	changes      chan application.Change
 	profiles     []profile.Profile
@@ -77,7 +74,7 @@ func newFakeApplication(profiles ...profile.Profile) *fakeApplication {
 	}
 	return &fakeApplication{
 		changes:  make(chan application.Change, 8),
-		profiles: append([]profile.Profile(nil), profiles...),
+		profiles: slices.Clone(profiles),
 		statuses: statuses,
 		logs:     map[string][]application.LogEntry{},
 		locked:   map[string]bool{},
@@ -87,14 +84,16 @@ func newFakeApplication(profiles ...profile.Profile) *fakeApplication {
 func (f *fakeApplication) Changes() <-chan application.Change { return f.changes }
 
 func (f *fakeApplication) Profiles() []profile.Profile {
-	return append([]profile.Profile(nil), f.profiles...)
+	return slices.Clone(f.profiles)
+}
+
+func (f *fakeApplication) index(id string) int {
+	return slices.IndexFunc(f.profiles, func(item profile.Profile) bool { return item.ID == id })
 }
 
 func (f *fakeApplication) Profile(id string) (profile.Profile, bool) {
-	for _, item := range f.profiles {
-		if item.ID == id {
-			return item, true
-		}
+	if i := f.index(id); i >= 0 {
+		return f.profiles[i], true
 	}
 	return profile.Profile{}, false
 }
@@ -107,7 +106,7 @@ func (f *fakeApplication) Status(id string) application.Status {
 }
 
 func (f *fakeApplication) Logs(id string) []application.LogEntry {
-	return append([]application.LogEntry(nil), f.logs[id]...)
+	return slices.Clone(f.logs[id])
 }
 func (f *fakeApplication) RuntimeLocked(id string) bool { return f.locked[id] }
 
@@ -123,11 +122,9 @@ func (f *fakeApplication) Save(item profile.Profile) (application.SaveResult, er
 	if f.saveErr != nil {
 		return application.SaveResult{}, f.saveErr
 	}
-	for index := range f.profiles {
-		if f.profiles[index].ID == item.ID {
-			f.profiles[index] = item
-			return application.SaveResult{Changed: true}, nil
-		}
+	if i := f.index(item.ID); i >= 0 {
+		f.profiles[i] = item
+		return application.SaveResult{Changed: true}, nil
 	}
 	return application.SaveResult{}, application.ErrProfileNotFound
 }
@@ -137,11 +134,9 @@ func (f *fakeApplication) Delete(id string) error {
 	if f.deleteErr != nil {
 		return f.deleteErr
 	}
-	for index := range f.profiles {
-		if f.profiles[index].ID == id {
-			f.profiles = append(f.profiles[:index], f.profiles[index+1:]...)
-			return nil
-		}
+	if i := f.index(id); i >= 0 {
+		f.profiles = slices.Delete(f.profiles, i, i+1)
+		return nil
 	}
 	return application.ErrProfileNotFound
 }
@@ -251,8 +246,6 @@ func TestUpdateHandlesChangeMessageWithoutPanic(t *testing.T) {
 	app := newFakeApplication(newTestProfile("alpha", 1080))
 	m := newModel(app, nil)
 
-	// Simulate a status change happening in the core before the change
-	// notification is delivered.
 	item := app.profiles[0]
 	app.statuses[item.ID] = application.StatusRunning
 
@@ -267,7 +260,7 @@ func TestUpdateHandlesChangeMessageWithoutPanic(t *testing.T) {
 	if cmd != nil {
 		t.Fatalf("expected nil cmd for changeMsg, got %v", cmd)
 	}
-	if m.list.items[0].status != application.StatusRunning {
+	if m.list.items[0].Status != application.StatusRunning {
 		t.Fatalf("status not refreshed after change message")
 	}
 	_ = m.render()
@@ -281,7 +274,7 @@ func TestViewRendersEmptyStateWhenNoProfiles(t *testing.T) {
 	if view == "" {
 		t.Fatalf("expected non-empty empty-state view")
 	}
-	if !contains(view, "No profiles yet") {
+	if !strings.Contains(view, "No profiles yet") {
 		t.Fatalf("expected empty-state message, got: %q", view)
 	}
 }
@@ -291,10 +284,10 @@ func TestViewRendersLoadErrorBanner(t *testing.T) {
 	m := newModel(app, errBoom)
 
 	view := m.render()
-	if !contains(view, "Failed to load profiles") {
+	if !strings.Contains(view, "Failed to load profiles") {
 		t.Fatalf("expected load error banner, got: %q", view)
 	}
-	if !contains(view, "boom") {
+	if !strings.Contains(view, "boom") {
 		t.Fatalf("expected load error text in banner, got: %q", view)
 	}
 }
@@ -313,10 +306,6 @@ func TestUpdateQuitsOnQKey(t *testing.T) {
 	}
 }
 
-func contains(haystack, needle string) bool {
-	return strings.Contains(haystack, needle)
-}
-
 func TestSelectingProfileRepopulatesLogViewport(t *testing.T) {
 	app := newFakeApplication(
 		newTestProfile("alpha", 1080),
@@ -328,7 +317,7 @@ func TestSelectingProfileRepopulatesLogViewport(t *testing.T) {
 	app.logs[betaID] = []application.LogEntry{{Message: "beta-line"}}
 
 	m := newModel(app, nil)
-	if !contains(m.logView.View(), "alpha-line") {
+	if !strings.Contains(m.logView.View(), "alpha-line") {
 		t.Fatalf("expected initial log viewport to contain alpha-line, got: %q", m.logView.View())
 	}
 
@@ -337,10 +326,10 @@ func TestSelectingProfileRepopulatesLogViewport(t *testing.T) {
 	if m.list.selectedID != betaID {
 		t.Fatalf("expected selection to move to beta, got %q", m.list.selectedID)
 	}
-	if !contains(m.logView.View(), "beta-line") {
+	if !strings.Contains(m.logView.View(), "beta-line") {
 		t.Fatalf("expected log viewport to repopulate with beta-line, got: %q", m.logView.View())
 	}
-	if contains(m.logView.View(), "alpha-line") {
+	if strings.Contains(m.logView.View(), "alpha-line") {
 		t.Fatalf("expected log viewport to no longer contain alpha-line, got: %q", m.logView.View())
 	}
 }
@@ -355,14 +344,12 @@ func TestChangeMsgAppendsLogAndAutoScrollsWhenAtBottom(t *testing.T) {
 		t.Fatalf("expected viewport to start at bottom")
 	}
 
-	// Simulate a new log line arriving in the core before the change
-	// notification is delivered.
 	app.logs[id] = append(app.logs[id], application.LogEntry{Message: "line-2"})
 
 	updated, _ := m.Update(changeMsg{change: application.Change{ProfileID: id}})
 	m = updated.(*model)
 
-	if !contains(m.logView.View(), "line-2") {
+	if !strings.Contains(m.logView.View(), "line-2") {
 		t.Fatalf("expected viewport to contain appended line-2, got: %q", m.logView.View())
 	}
 	if !m.logView.AtBottom() {
@@ -397,7 +384,7 @@ func TestConnectKeyNoOpWhenRuntimeLocked(t *testing.T) {
 	if m.toast == "" {
 		t.Fatalf("expected a toast message to be set when runtime locked")
 	}
-	if !contains(m.render(), m.toast) {
+	if !strings.Contains(m.render(), m.toast) {
 		t.Fatalf("expected View() to render the toast message, got: %q", m.render())
 	}
 }
@@ -414,7 +401,7 @@ func TestConnectErrorPopulatesVisibleErrorState(t *testing.T) {
 		t.Fatalf("expected lastActionErr to be set after Connect failure")
 	}
 	view := m.render()
-	if !contains(view, "boom") {
+	if !strings.Contains(view, "boom") {
 		t.Fatalf("expected View() to render the connect error, got: %q", view)
 	}
 }
@@ -436,8 +423,6 @@ func TestAddKeyOpensFormAndSubmitCallsSave(t *testing.T) {
 		t.Fatalf("expected the 'a' form to be IsNew()==true")
 	}
 
-	// Simulate the huh.Form reaching a completed state, as it would once
-	// the user fills in required fields and submits.
 	m.form.Form().State = huh.StateCompleted
 
 	updated, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
@@ -548,11 +533,10 @@ func TestServiceKeyOpensPanelUnsupported(t *testing.T) {
 		t.Fatalf("expected an unsupported service panel")
 	}
 	view := m.render()
-	if !contains(view, "not yet supported") {
+	if !strings.Contains(view, "not yet supported") {
 		t.Fatalf("expected unsupported message in view, got: %q", view)
 	}
 
-	// Any key closes an unsupported panel.
 	updated, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
 	m = updated.(*model)
 	if m.mode != modeList {
@@ -575,7 +559,6 @@ func TestServiceKeyLoadsStatusAndInstalls(t *testing.T) {
 		t.Fatalf("expected a status-loading tea.Cmd")
 	}
 
-	// Simulate the async Status() result arriving.
 	statusMsg := cmd()
 	updated, _ = m.Update(statusMsg)
 	m = updated.(*model)
@@ -583,7 +566,6 @@ func TestServiceKeyLoadsStatusAndInstalls(t *testing.T) {
 		t.Fatalf("expected Loading=false after StatusResultMsg")
 	}
 
-	// Confirm install.
 	updated, cmd = m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
 	m = updated.(*model)
 	if !m.serviceModel.Busy {
@@ -606,7 +588,7 @@ func TestServiceKeyLoadsStatusAndInstalls(t *testing.T) {
 	if m.mode != modeList {
 		t.Fatalf("expected panel to close after a successful install, got mode=%v", m.mode)
 	}
-	if !contains(m.toast, "enabled") {
+	if !strings.Contains(m.toast, "enabled") {
 		t.Fatalf("expected a success toast mentioning 'enabled', got: %q", m.toast)
 	}
 }
@@ -625,8 +607,6 @@ func TestServiceKeyLockHeldOffersForceRetry(t *testing.T) {
 	updated, _ := m.Update(cmd())
 	m = updated.(*model)
 
-	// First 'y': attempts a non-forced install, which fails with
-	// ErrLockHeld.
 	_, cmd = m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
 	updated, _ = m.Update(cmd())
 	m = updated.(*model)
@@ -637,7 +617,6 @@ func TestServiceKeyLockHeldOffersForceRetry(t *testing.T) {
 		t.Fatalf("expected exactly one non-forced Install call, got: %v", fake.installCalls)
 	}
 
-	// Second 'y': forces the retry.
 	fake.installErr = nil
 	_, cmd = m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
 	if cmd == nil {
@@ -665,7 +644,7 @@ func TestServiceKeyUninstallsWhenInstalled(t *testing.T) {
 	m = updated.(*model)
 
 	view := m.render()
-	if !contains(view, "Disable") {
+	if !strings.Contains(view, "Disable") {
 		t.Fatalf("expected the panel to offer to disable an installed service, got: %q", view)
 	}
 
@@ -683,7 +662,7 @@ func TestServiceKeyUninstallsWhenInstalled(t *testing.T) {
 	if m.mode != modeList {
 		t.Fatalf("expected panel to close after a successful uninstall, got mode=%v", m.mode)
 	}
-	if !contains(m.toast, "disabled") {
+	if !strings.Contains(m.toast, "disabled") {
 		t.Fatalf("expected a success toast mentioning 'disabled', got: %q", m.toast)
 	}
 }
@@ -715,13 +694,11 @@ func TestServiceStalePanelResultIsDiscardedAfterReopen(t *testing.T) {
 	fake := &fakeInstaller{supported: true, status: svcinstall.Status{Installed: false}}
 	m.svc = fake
 
-	// First open: dispatch Status, but do not deliver its result yet.
 	_, firstCmd := m.Update(tea.KeyPressMsg{Code: 'S', Text: "S"})
 	if firstCmd == nil {
 		t.Fatalf("expected a status-loading tea.Cmd on first open")
 	}
 
-	// Close, then reopen: this bumps serviceGen and creates a fresh panel.
 	updated, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
 	m = updated.(*model)
 	if m.mode != modeList {
@@ -734,8 +711,6 @@ func TestServiceStalePanelResultIsDiscardedAfterReopen(t *testing.T) {
 		t.Fatalf("expected a status-loading tea.Cmd on second open")
 	}
 
-	// Deliver the FIRST (stale) command's result now, after the second
-	// open. It must be discarded, not applied to the reopened panel.
 	staleMsg := firstCmd()
 	updated, _ = m.Update(staleMsg)
 	m = updated.(*model)
@@ -743,8 +718,6 @@ func TestServiceStalePanelResultIsDiscardedAfterReopen(t *testing.T) {
 		t.Fatalf("expected the reopened panel to still be Loading after a stale result was discarded")
 	}
 
-	// Now deliver the SECOND (current) command's result; it must be
-	// applied.
 	currentMsg := secondCmd()
 	updated, _ = m.Update(currentMsg)
 	m = updated.(*model)
@@ -767,7 +740,7 @@ func TestHelpKeyShowsAndTogglesOffHelp(t *testing.T) {
 		t.Fatalf("expected mode=modeHelp after '?', got %v", m.mode)
 	}
 	view := m.render()
-	if !contains(view, "quit") {
+	if !strings.Contains(view, "quit") {
 		t.Fatalf("expected help view to render keybinding help, got: %q", view)
 	}
 
@@ -835,7 +808,7 @@ func TestForwardsKeyOpensAndEscClosesLocalForwards(t *testing.T) {
 
 	updated, _ := m.Update(tea.KeyPressMsg{Code: 'f', Text: "f"})
 	m = updated.(*model)
-	if m.mode != modeForwards || !contains(m.render(), "127.0.0.1:2222") || !contains(m.render(), "saved, not connected") {
+	if m.mode != modeForwards || !strings.Contains(m.render(), "127.0.0.1:2222") || !strings.Contains(m.render(), "saved, not connected") {
 		t.Fatalf("mode=%v view=%q", m.mode, m.render())
 	}
 	updated, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})

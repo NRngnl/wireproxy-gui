@@ -3,6 +3,7 @@ package application
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -423,7 +424,7 @@ func TestLogoutClearsAuthAndRestoresItOnRuntimeFailure(t *testing.T) {
 	item.TailscaleConfig.Authenticated = true
 	service, repository, _, runtime := newLoadedService(t, item)
 
-	err := service.Logout(context.Background(), item.ID)
+	err := service.Logout(t.Context(), item.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -439,7 +440,7 @@ func TestLogoutClearsAuthAndRestoresItOnRuntimeFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	runtime.logoutErr = errStateRemovalFailed
-	err = service.Logout(context.Background(), item.ID)
+	err = service.Logout(t.Context(), item.ID)
 	if err == nil {
 		t.Fatal("expected runtime logout failure")
 	}
@@ -467,7 +468,7 @@ func TestExitNodesLogsEmptyResult(t *testing.T) {
 	service, _, _, runtime := newLoadedService(t, item)
 	runtime.exitNodes = []connection.ExitNode{}
 
-	nodes, err := service.ExitNodes(context.Background(), item.ID)
+	nodes, err := service.ExitNodes(t.Context(), item.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -499,11 +500,11 @@ func TestDisconnectAllMarksActiveStatusesStopping(t *testing.T) {
 
 func TestShutdownStopsProfilesOnce(t *testing.T) {
 	service, _, _, runtime := newLoadedService(t)
-	err := service.Shutdown(context.Background())
+	err := service.Shutdown(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = service.Shutdown(context.Background())
+	err = service.Shutdown(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -551,12 +552,11 @@ func TestPrepareImportedNeverAssignsOutOfRangePort(t *testing.T) {
 
 func assertLogContains(t *testing.T, service *Service, profileID, want string) {
 	t.Helper()
-	for _, entry := range service.Logs(profileID) {
-		if strings.Contains(entry.Message, want) {
-			return
-		}
+	logs := service.Logs(profileID)
+	if slices.ContainsFunc(logs, func(entry LogEntry) bool { return strings.Contains(entry.Message, want) }) {
+		return
 	}
-	t.Fatalf("logs for %s do not contain %q: %#v", profileID, want, service.Logs(profileID))
+	t.Fatalf("logs for %s do not contain %q: %#v", profileID, want, logs)
 }
 
 func waitFor(t *testing.T, condition func() bool, description string) {
@@ -573,7 +573,7 @@ func waitFor(t *testing.T, condition func() bool, description string) {
 
 func newLoadedService(t *testing.T, profiles ...profile.Profile) (*Service, *fakeRepository, *fakeCodec, *fakeRuntime) {
 	t.Helper()
-	repository := &fakeRepository{profiles: append([]profile.Profile(nil), profiles...)}
+	repository := &fakeRepository{profiles: slices.Clone(profiles)}
 	codec := &fakeCodec{}
 	runtime := newFakeRuntime()
 	service := New(repository, codec, runtime)
@@ -596,7 +596,7 @@ type fakeRepository struct {
 func (r *fakeRepository) Load() ([]profile.Profile, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return append([]profile.Profile(nil), r.profiles...), r.loadErr
+	return slices.Clone(r.profiles), r.loadErr
 }
 
 func (r *fakeRepository) Save(profiles []profile.Profile) error {
@@ -610,7 +610,7 @@ func (r *fakeRepository) Save(profiles []profile.Profile) error {
 			return err
 		}
 	}
-	r.profiles = append([]profile.Profile(nil), profiles...)
+	r.profiles = slices.Clone(profiles)
 	return nil
 }
 
@@ -623,7 +623,7 @@ func (r *fakeRepository) queueSaveError(err error) {
 func (r *fakeRepository) snapshot() []profile.Profile {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return append([]profile.Profile(nil), r.profiles...)
+	return slices.Clone(r.profiles)
 }
 
 func (r *fakeRepository) saveCallCount() int {
@@ -641,12 +641,12 @@ type fakeCodec struct {
 }
 
 func (c *fakeCodec) DecodeImport(string, []byte) ([]profile.Profile, error) {
-	return append([]profile.Profile(nil), c.decoded...), c.decodeErr
+	return slices.Clone(c.decoded), c.decodeErr
 }
 
 func (c *fakeCodec) EncodeExport(profiles []profile.Profile) ([]byte, error) {
-	c.encodeInput = append([]profile.Profile(nil), profiles...)
-	return append([]byte(nil), c.encoded...), c.encodeErr
+	c.encodeInput = slices.Clone(profiles)
+	return slices.Clone(c.encoded), c.encodeErr
 }
 
 type fakeRuntime struct {
@@ -716,7 +716,7 @@ func (r *fakeRuntime) Running(profileID string) bool {
 func (r *fakeRuntime) ExitNodes(context.Context, string) ([]connection.ExitNode, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return append([]connection.ExitNode(nil), r.exitNodes...), r.exitNodesErr
+	return slices.Clone(r.exitNodes), r.exitNodesErr
 }
 
 func (r *fakeRuntime) UpdateExitNode(_ context.Context, profileID string, config profile.TailscaleConfig) error {
@@ -785,9 +785,7 @@ func (r *fakeRuntime) Stop(profileID string) bool {
 func (r *fakeRuntime) StopAll() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for profileID := range r.running {
-		delete(r.running, profileID)
-	}
+	clear(r.running)
 }
 
 func (r *fakeRuntime) StopAllAndWait(context.Context) error {

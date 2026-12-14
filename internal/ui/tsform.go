@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 
@@ -106,7 +107,7 @@ func (w *workbench) exitPicker(c *ui.Context, sz theme.Size, locked bool) {
 
 func (w *workbench) forwards(c *ui.Context, tk *theme.Tokens, sz theme.Size, locked bool) {
 	fwdProtoW, fwdPortW, padX, mono, portHead := float32(96), float32(110), float32(12), tk.FontSize, tr("Listen port")
-	if w.width > 0 && w.width < narrowBelow {
+	if w.isNarrow() {
 		fwdPortW, padX, mono, portHead = 64, 8, tk.FontSizeSM, tr("Port")
 	}
 	if len(w.draft.Forwards) > 0 {
@@ -133,7 +134,7 @@ func (w *workbench) forwards(c *ui.Context, tk *theme.Tokens, sz theme.Size, loc
 					ui.Text(c, strconv.Itoa(f.ListenPort)).Width(fwdPortW).Shrink(0).Font("monospace").FontSize(mono).TextColor(tk.Text)
 					ui.Text(c, f.TargetAddr).Grow(1).MinWidth(0).Font("monospace").FontSize(mono).TextColor(tk.Text).SingleLine().Ellipsis("…")
 					if action.ActionIcon(c.Key("rm"+strconv.Itoa(i)), lucide.Trash2(), action.ActionIconProps{Size: theme.Small, Danger: true, Title: tr("Remove")}).Disabled(locked).Clicked() {
-						w.draft.Forwards = append(w.draft.Forwards[:i:i], w.draft.Forwards[i+1:]...)
+						w.draft.Forwards = slices.Concat(w.draft.Forwards[:i], w.draft.Forwards[i+1:])
 					}
 				})
 			}

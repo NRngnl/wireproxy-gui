@@ -1,7 +1,9 @@
 package screens
 
 import (
+	"errors"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/NRngnl/wireproxy-gui/internal/profile"
@@ -25,9 +27,6 @@ func TestEditFormResultRoundTripsWireGuard(t *testing.T) {
 		t.Fatalf("expected Form() to return a non-nil huh.Form")
 	}
 
-	// Simulate the user editing fields via the form's bound scratch
-	// state directly (bypassing the interactive huh runtime, which
-	// requires a terminal).
 	form.name = "renamed-vpn"
 	form.kind = kindWireGuard
 	form.socksHost = "0.0.0.0"
@@ -115,8 +114,6 @@ func TestEditFormResultPreservesAutoStartAuthenticatedAndPortForwards(t *testing
 
 	form := NewEditForm(existing, false)
 
-	// Simulate a benign edit that doesn't touch AutoStart, Authenticated,
-	// or PortForwards via any dedicated control.
 	form.name = "ts-preserved-renamed"
 
 	got := form.Result()
@@ -127,7 +124,7 @@ func TestEditFormResultPreservesAutoStartAuthenticatedAndPortForwards(t *testing
 	if got.TailscaleConfig.Authenticated != true {
 		t.Fatalf("TailscaleConfig.Authenticated = %v, want true (must be preserved)", got.TailscaleConfig.Authenticated)
 	}
-	if !reflect.DeepEqual(got.TailscaleConfig.PortForwards, existing.TailscaleConfig.PortForwards) {
+	if !slices.Equal(got.TailscaleConfig.PortForwards, existing.TailscaleConfig.PortForwards) {
 		t.Fatalf("PortForwards = %#v, want %#v (must be preserved unchanged)", got.TailscaleConfig.PortForwards, existing.TailscaleConfig.PortForwards)
 	}
 }
@@ -145,7 +142,8 @@ func TestEditFormDefaultsForNewProfile(t *testing.T) {
 	}
 }
 
-func TestTrimmedEmpty(t *testing.T) {
+func TestRequireNonEmpty(t *testing.T) {
+	validate := requireNonEmpty(profile.ErrProfileNameRequired)
 	cases := map[string]bool{
 		"":     true,
 		"   ":  true,
@@ -153,9 +151,13 @@ func TestTrimmedEmpty(t *testing.T) {
 		"x":    false,
 		" x ":  false,
 	}
-	for input, want := range cases {
-		if got := trimmedEmpty(input); got != want {
-			t.Errorf("trimmedEmpty(%q) = %v, want %v", input, got, want)
+	for input, wantErr := range cases {
+		err := validate(input)
+		if wantErr && !errors.Is(err, profile.ErrProfileNameRequired) {
+			t.Errorf("validate(%q) = %v, want ErrProfileNameRequired", input, err)
+		}
+		if !wantErr && err != nil {
+			t.Errorf("validate(%q) = %v, want nil", input, err)
 		}
 	}
 }

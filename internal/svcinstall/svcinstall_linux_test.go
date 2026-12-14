@@ -8,25 +8,22 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/NRngnl/wireproxy-gui/internal/lock"
 )
 
-// fakeCall records one invocation of runCommand.
 type fakeCall struct {
 	name string
 	args []string
 }
 
-// fakeRunner builds a runCommand replacement that records every
-// invocation (in order) and returns a canned response looked up by the
-// joined command line, falling back to a default response.
 type fakeRunner struct {
-	calls    []fakeCall
-	handlers map[string]func() ([]byte, error)
-	// defaultOut/defaultErr are returned when no handler key matches.
+	calls      []fakeCall
+	handlers   map[string]func() ([]byte, error)
 	defaultOut []byte
 	defaultErr error
 }
@@ -44,7 +41,7 @@ func (f *fakeRunner) on(name string, out []byte, err error, args ...string) {
 }
 
 func (f *fakeRunner) run(_ context.Context, name string, args ...string) ([]byte, error) {
-	f.calls = append(f.calls, fakeCall{name: name, args: append([]string(nil), args...)})
+	f.calls = append(f.calls, fakeCall{name: name, args: slices.Clone(args)})
 	if h, ok := f.handlers[f.key(name, args...)]; ok {
 		return h()
 	}
@@ -58,36 +55,15 @@ func (f *fakeRunner) install(t *testing.T) {
 	t.Cleanup(func() { runCommand = orig })
 }
 
-// exitError builds an *exec.ExitError with the given exit code, the way
-// systemctl's boolean-query subcommands report their answer.
 func exitError(t *testing.T, code int) error {
 	t.Helper()
-	cmd := exec.CommandContext(context.Background(), "sh", "-c", "exit "+itoa(code))
+	cmd := exec.CommandContext(t.Context(), "sh", "-c", "exit "+strconv.Itoa(code))
 	err := cmd.Run()
-	var exitErr *exec.ExitError
-	if !errors.As(err, &exitErr) {
+	exitErr, ok := errors.AsType[*exec.ExitError](err)
+	if !ok {
 		t.Fatalf("expected *exec.ExitError, got %v (%T)", err, err)
 	}
 	return exitErr
-}
-
-func itoa(i int) string {
-	if i == 0 {
-		return "0"
-	}
-	neg := i < 0
-	if neg {
-		i = -i
-	}
-	var buf []byte
-	for i > 0 {
-		buf = append([]byte{byte('0' + i%10)}, buf...)
-		i /= 10
-	}
-	if neg {
-		buf = append([]byte{'-'}, buf...)
-	}
-	return string(buf)
 }
 
 func setHome(t *testing.T) string {
@@ -99,6 +75,21 @@ func setHome(t *testing.T) string {
 		t.Skipf("os.UserHomeDir() does not respect $HOME on this platform (got %q, err %v); skipping", got, err)
 	}
 	return home
+}
+
+func writeDummyUnit(t *testing.T, home string) string {
+	t.Helper()
+	dir := filepath.Join(home, ".config", "systemd", "user")
+	err := os.MkdirAll(dir, 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, unitFileName)
+	err = os.WriteFile(path, []byte("[Unit]\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
 
 func TestInstallCallsDaemonReloadBeforeEnable(t *testing.T) {
@@ -114,7 +105,7 @@ func TestInstallCallsDaemonReloadBeforeEnable(t *testing.T) {
 
 	installer := linuxInstaller{}
 	storePath := filepath.Join(t.TempDir(), "profiles.json")
-	err = installer.Install(context.Background(), Options{
+	err = installer.Install(t.Context(), Options{
 		StorePath:        storePath,
 		DaemonBinaryPath: daemonPath,
 	})
@@ -145,7 +136,7 @@ func TestUninstallNoUnitFileIsNoOp(t *testing.T) {
 	fr.install(t)
 
 	installer := linuxInstaller{}
-	err := installer.Uninstall(context.Background())
+	err := installer.Uninstall(t.Context())
 	if err != nil {
 		t.Fatalf("Uninstall() error = %v, want nil", err)
 	}
@@ -158,20 +149,10 @@ func TestUninstallInstalledStopsDisablesRemovesReloads(t *testing.T) {
 	home := setHome(t)
 	fr := newFakeRunner()
 	fr.install(t)
-
-	dir := filepath.Join(home, ".config", "systemd", "user")
-	err := os.MkdirAll(dir, 0o755)
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(dir, unitFileName)
-	err = os.WriteFile(path, []byte("[Unit]\n"), 0o644)
-	if err != nil {
-		t.Fatal(err)
-	}
+	path := writeDummyUnit(t, home)
 
 	installer := linuxInstaller{}
-	err = installer.Uninstall(context.Background())
+	err := installer.Uninstall(t.Context())
 	if err != nil {
 		t.Fatalf("Uninstall() error = %v", err)
 	}
@@ -202,20 +183,10 @@ func TestStatusMapsEnabledActive(t *testing.T) {
 	fr.on("systemctl", []byte("enabled\n"), nil, "--user", "is-enabled", unitFileName)
 	fr.on("systemctl", []byte("active\n"), nil, "--user", "is-active", unitFileName)
 	fr.install(t)
-
-	dir := filepath.Join(home, ".config", "systemd", "user")
-	err := os.MkdirAll(dir, 0o755)
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(dir, unitFileName)
-	err = os.WriteFile(path, []byte("[Unit]\n"), 0o644)
-	if err != nil {
-		t.Fatal(err)
-	}
+	writeDummyUnit(t, home)
 
 	installer := linuxInstaller{}
-	status, err := installer.Status(context.Background())
+	status, err := installer.Status(t.Context())
 	if err != nil {
 		t.Fatalf("Status() error = %v", err)
 	}
@@ -230,20 +201,10 @@ func TestStatusMapsDisabledInactive(t *testing.T) {
 	fr.on("systemctl", []byte("disabled\n"), exitError(t, 1), "--user", "is-enabled", unitFileName)
 	fr.on("systemctl", []byte("inactive\n"), exitError(t, 3), "--user", "is-active", unitFileName)
 	fr.install(t)
-
-	dir := filepath.Join(home, ".config", "systemd", "user")
-	err := os.MkdirAll(dir, 0o755)
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(dir, unitFileName)
-	err = os.WriteFile(path, []byte("[Unit]\n"), 0o644)
-	if err != nil {
-		t.Fatal(err)
-	}
+	writeDummyUnit(t, home)
 
 	installer := linuxInstaller{}
-	status, err := installer.Status(context.Background())
+	status, err := installer.Status(t.Context())
 	if err != nil {
 		t.Fatalf("Status() error = %v", err)
 	}
@@ -263,20 +224,10 @@ func TestStatusSystemctlNotFoundIsError(t *testing.T) {
 	fr := newFakeRunner()
 	fr.defaultErr = errSystemctlMissing
 	fr.install(t)
-
-	dir := filepath.Join(home, ".config", "systemd", "user")
-	err := os.MkdirAll(dir, 0o755)
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(dir, unitFileName)
-	err = os.WriteFile(path, []byte("[Unit]\n"), 0o644)
-	if err != nil {
-		t.Fatal(err)
-	}
+	writeDummyUnit(t, home)
 
 	installer := linuxInstaller{}
-	_, err = installer.Status(context.Background())
+	_, err := installer.Status(t.Context())
 	if err == nil {
 		t.Fatal("Status() error = nil, want a real invocation error when systemctl is not found")
 	}
@@ -301,7 +252,7 @@ func TestInstallReturnsErrLockHeldWithoutInvokingSystemctl(t *testing.T) {
 	}
 
 	installer := linuxInstaller{}
-	err = installer.Install(context.Background(), Options{
+	err = installer.Install(t.Context(), Options{
 		StorePath:        storePath,
 		DaemonBinaryPath: daemonPath,
 		Force:            false,
