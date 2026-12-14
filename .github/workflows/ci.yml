@@ -33,6 +33,13 @@ jobs:
       - name: Test
         run: go test -race -tags=ci -count=1 ./...
 
+      - name: Cross-platform pure-Go build check
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./...
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...
+          CGO_ENABLED=0 GOOS=js GOARCH=wasm go build -o /dev/null ./cmd/wireproxy-ui-preview
+
   lint:
     name: Lint
     runs-on: ubuntu-24.04
@@ -50,5 +57,5 @@ jobs:
       - name: Lint
         uses: golangci/golangci-lint-action@v9
         with:
-          version: v2.15.0
+          version: v2.16.0
           args: --build-tags=ci --max-issues-per-linter=0 --max-same-issues=0

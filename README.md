@@ -45,7 +45,7 @@ The [tap](https://github.com/NRngnl/homebrew-tap) tracks the latest GitHub relea
 
 ## Requirements
 
-- Go 1.27.3.
+- Go 1.27.5.
 - macOS, Linux, or Windows. Builds are pure Go (`CGO_ENABLED=0`).
 - Linux runtime: GTK 3 for the window and file dialogs; the tray icon also needs
   `libayatana-appindicator3` and `libdbusmenu`. Without them the app runs
