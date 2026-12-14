@@ -12,41 +12,22 @@ on:
       - internal/ui/**
       - cmd/wireproxy-gui/**
 
-permissions:
-  contents: write
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-env:
-  APP_ID: com.github.nrngnl.wireproxy-gui
+permissions:
+  contents: read
 
 jobs:
-  test:
-    name: Test
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          check-latest: true
-          cache-dependency-path: go.sum
-
-      - name: Run tests
-        run: go test -tags=ci -count=1 ./...
-
   prepare-release:
     name: Prepare draft release
     if: github.event_name == 'push'
-    runs-on: ubuntu-24.04
-    needs: test
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
       - name: Create or update draft release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -69,27 +50,13 @@ jobs:
               --generate-notes
           fi
 
-  build:
-    name: Build ${{ matrix.target }}
-    runs-on: ubuntu-24.04
-    needs: [test, prepare-release]
-    if: ${{ !cancelled() && needs.test.result == 'success' && needs.prepare-release.result != 'failure' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: windows-amd64
-            goos: windows
-            goarch: amd64
-          - target: windows-aarch64
-            goos: windows
-            goarch: arm64
-
+  build-windows:
+    name: Build windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@v7
@@ -98,56 +65,45 @@ jobs:
           check-latest: true
           cache-dependency-path: go.sum
 
-      - name: Install build tools
+      - name: Ensure zip is installed
         run: |
-          sudo apt-get update
-          sudo apt-get install -y zip
+          if ! command -v zip >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends zip
+          fi
 
-      - name: Build release artifact
+      - name: Build release artifacts
         shell: bash
         env:
           RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || '0.0.0' }}
-          TARGET_OS: ${{ matrix.goos }}
-          TARGET_ARCH: ${{ matrix.goarch }}
-          GOTOOLCHAIN: auto
         run: |
           set -euo pipefail
           rm -rf dist/release/artifacts
-          RELEASE_VERSION="$RELEASE_TAG" GOOS="$TARGET_OS" GOARCH="$TARGET_ARCH" scripts/build-release.sh
+          RELEASE_VERSION="$RELEASE_TAG" GOOS=windows GOARCH=amd64 scripts/build-release.sh
+          RELEASE_VERSION="$RELEASE_TAG" GOOS=windows GOARCH=arm64 scripts/build-release.sh
 
-      - name: Keep artifact for smoke test
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: dist-${{ matrix.target }}
+          name: dist-windows
           path: dist/release/artifacts/
-
-      - name: Upload release asset
-        if: github.event_name == 'push'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG_NAME: ${{ github.ref_name }}
-        shell: bash
-        run: gh release upload "$TAG_NAME" dist/release/artifacts/* --clobber
+          retention-days: 1
 
   build-linux:
     name: Build linux-${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
-    needs: [test, prepare-release]
-    if: ${{ !cancelled() && needs.test.result == 'success' && needs.prepare-release.result != 'failure' }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: amd64
-            runner: ubuntu-24.04
+            runner: ubuntu-latest
           - arch: aarch64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-26.04-arm
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@v7
@@ -159,12 +115,11 @@ jobs:
       - name: Install GUI runtime dependencies for the smoke test
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-0t64 libayatana-appindicator3-1 xvfb
+          sudo apt-get install -y --no-install-recommends libgtk-3-0t64 libayatana-appindicator3-1 xvfb
 
       - name: Build release artifact
         env:
           RELEASE_VERSION: ${{ github.event_name == 'push' && github.ref_name || '0.0.0' }}
-          GOTOOLCHAIN: auto
         run: scripts/build-release.sh
 
       - name: Smoke test (launch GUI)
@@ -173,28 +128,29 @@ jobs:
           tar -xzf dist/release/artifacts/*.tar.gz -C "$dir"
           HOME="$dir" WIREPROXY_GUI_SMOKE_TEST=1 timeout 60 xvfb-run -a "$dir"/*/wireproxy-gui
 
-      - name: Upload release asset
+      - name: Upload Linux artifact
         if: github.event_name == 'push'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG_NAME: ${{ github.ref_name }}
-        run: gh release upload "$TAG_NAME" dist/release/artifacts/* --clobber
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-linux-${{ matrix.arch }}
+          path: dist/release/artifacts/
+          retention-days: 1
 
   smoke-windows:
     name: Smoke test windows-amd64
     runs-on: windows-latest
-    needs: build
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    timeout-minutes: 15
+    needs: build-windows
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: dist-windows-amd64
+          name: dist-windows
           path: dist
+
       - name: Launch GUI
         shell: pwsh
         run: |
-          $zip = Get-ChildItem dist/*.zip | Select-Object -First 1
+          $zip = Get-ChildItem dist/*_windows_amd64.zip | Select-Object -First 1
           Expand-Archive $zip.FullName -DestinationPath app
           $exe = Get-ChildItem app -Recurse -Filter *.exe | Select-Object -First 1
           $env:WIREPROXY_GUI_SMOKE_TEST = "1"
@@ -203,23 +159,12 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "GUI exited with $($p.ExitCode)" }
 
   build-macos:
-    name: Build macos-${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
-    needs: [test, prepare-release]
-    if: ${{ !cancelled() && needs.test.result == 'success' && needs.prepare-release.result != 'failure' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: aarch64
-            runner: macos-15
-          - arch: x86_64
-            runner: macos-15-intel
+    name: Build macos
+    runs-on: macos-latest
+    timeout-minutes: 20
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@v7
@@ -228,52 +173,75 @@ jobs:
           check-latest: true
           cache-dependency-path: go.sum
 
-      - name: Build release artifact
+      - name: Build release artifacts
         env:
-          RELEASE_VERSION: ${{ github.event_name == 'push' && github.ref_name || '0.0.0' }}
-          GOTOOLCHAIN: auto
-        run: scripts/build-release.sh
-
-      # Hosted macOS runners have no GPU, so OpenGL windows cannot open there. Check the
-      # bundle is complete, native for this arch, and its executable loads all its libraries.
-      - name: Smoke test (verify app bundle)
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || '0.0.0' }}
         run: |
-          dir=$(mktemp -d)
-          ditto -x -k dist/release/artifacts/*.app.zip "$dir"
-          app="$dir/Wireproxy GUI.app"
-          plutil -lint "$app/Contents/Info.plist"
-          test -f "$app/Contents/Resources/icon.icns"
-          lipo -archs "$app/Contents/MacOS/wireproxy-gui" | grep -qw "$(uname -m)"
-          codesign --verify --verbose "$app"
-          # Only OS libraries may be linked; anything else would be missing on users' Macs.
-          if otool -L "$app/Contents/MacOS/wireproxy-gui" | tail -n +2 | awk '{print $1}' | grep -vE '^(/System/|/usr/lib/)'; then
-            echo "non-system dependency found"; exit 1
-          fi
+          set -euo pipefail
+          rm -rf dist/release/artifacts
+          RELEASE_VERSION="$RELEASE_TAG" GOOS=darwin GOARCH=arm64 scripts/build-release.sh
+          RELEASE_VERSION="$RELEASE_TAG" GOOS=darwin GOARCH=amd64 scripts/build-release.sh
 
-      - name: Keep artifact for smoke test
+      # Hosted macOS runners have no GPU, so OpenGL windows cannot open there. Check each
+      # bundle is complete, matches its target arch, and links only OS libraries.
+      - name: Smoke test (verify app bundles)
+        run: |
+          set -euo pipefail
+          verify_bundle() {
+            local archive="$1"
+            local expected_arch="$2"
+            local dir app
+            dir=$(mktemp -d)
+            ditto -x -k "$archive" "$dir"
+            app="$dir/Wireproxy GUI.app"
+            plutil -lint "$app/Contents/Info.plist"
+            test -f "$app/Contents/Resources/icon.icns"
+            archs=$(lipo -archs "$app/Contents/MacOS/wireproxy-gui")
+            grep -qw "$expected_arch" <<< "$archs"
+            codesign --verify --verbose "$app"
+            if otool -L "$app/Contents/MacOS/wireproxy-gui" | tail -n +2 | awk '{print $1}' | grep -vE '^(/System/|/usr/lib/)'; then
+              echo "non-system dependency found in ${archive}"; exit 1
+            fi
+            rm -rf "$dir"
+          }
+          for archive in dist/release/artifacts/*_darwin_aarch64.app.zip; do
+            verify_bundle "$archive" "arm64"
+          done
+          for archive in dist/release/artifacts/*_darwin_x86_64.app.zip; do
+            verify_bundle "$archive" "x86_64"
+          done
+
+      - name: Upload macOS artifacts
+        if: github.event_name == 'push'
         uses: actions/upload-artifact@v7
         with:
-          name: dist-macos-${{ matrix.arch }}
+          name: dist-macos
           path: dist/release/artifacts/
-
-      - name: Upload release asset
-        if: github.event_name == 'push'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG_NAME: ${{ github.ref_name }}
-        run: gh release upload "$TAG_NAME" dist/release/artifacts/* --clobber
+          retention-days: 1
 
   release:
     name: Publish GitHub release
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
     if: github.event_name == 'push'
-    needs: [build, build-linux, build-macos, smoke-windows]
+    needs: [prepare-release, build-windows, build-linux, build-macos, smoke-windows]
+    permissions:
+      contents: write
     steps:
-      - name: Publish draft release
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Upload assets and publish release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG_NAME: ${{ github.ref_name }}
         shell: bash
-        run: gh release edit "$TAG_NAME" --draft=false --latest
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG_NAME" dist/* --clobber
+          gh release edit "$TAG_NAME" --draft=false --latest

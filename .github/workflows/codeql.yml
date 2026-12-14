@@ -7,12 +7,20 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - "CHANGELOG.md"
+      - "VERSION"
+      - ".release-please-manifest.json"
+      - "README.md"
+      - "SECURITY.md"
+      - "AGENTS.md"
+      - "LICENSE"
   schedule:
     - cron: "37 8 * * 1"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   actions: read
@@ -22,7 +30,8 @@ permissions:
 jobs:
   analyze:
     name: CodeQL Go
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -38,6 +47,7 @@ jobs:
         uses: github/codeql-action/init@v4
         with:
           languages: go
+          build-mode: autobuild
 
       - name: Autobuild
         uses: github/codeql-action/autobuild@v4
