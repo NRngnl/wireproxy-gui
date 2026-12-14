@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.4](https://github.com/NRngnl/wireproxy-gui/compare/v0.5.3...v0.5.4) (2026-12-14)
+
+
+### Performance Improvements
+
+* **net:** optimize tailscale, socks5, forward, and dns paths ([#48](https://github.com/NRngnl/wireproxy-gui/issues/48)) ([3ece8c7](https://github.com/NRngnl/wireproxy-gui/commit/3ece8c7228a8cd682ae9ddf647291a31aafcf53c))
+* **wireguard:** add 128-batch tun, fast udp bind, and socks5 connect relay ([#51](https://github.com/NRngnl/wireproxy-gui/issues/51)) ([8cfcc5e](https://github.com/NRngnl/wireproxy-gui/commit/8cfcc5ecbe6900886a9e62c678882ad5ee1d772f))
+
 ## [0.5.3](https://github.com/NRngnl/wireproxy-gui/compare/v0.5.2...v0.5.3) (2026-12-14)
 
 
