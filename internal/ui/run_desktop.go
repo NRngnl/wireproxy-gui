@@ -84,7 +84,6 @@ func (d *host) open(ctx context.Context) {
 	}
 	w.window.Show()
 	go w.observe(ctx)
-	// Release smoke test: start the real GUI, then quit once the window is up.
 	if os.Getenv("WIREPROXY_GUI_SMOKE_TEST") == "1" {
 		time.AfterFunc(2*time.Second, mygo.App.Quit)
 	}

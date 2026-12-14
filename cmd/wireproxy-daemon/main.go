@@ -21,6 +21,10 @@ import (
 )
 
 func main() {
+	os.Exit(run())
+}
+
+func run() int {
 	defaultStorePath, err := profilejson.DefaultStorePath()
 	if err != nil {
 		defaultStorePath = filepath.Join(".", "profiles.json")
@@ -36,16 +40,13 @@ func main() {
 		f, err := os.OpenFile(*logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "wireproxy-daemon: failed to open log file %q: %v\n", *logFile, err)
-			os.Exit(1)
+			return 1
 		}
-		logger := daemon.NewLogger(f, *jsonLogs)
-		code := runDaemon(*storePath, logger)
-		_ = f.Close()
-		os.Exit(code)
+		defer func() { _ = f.Close() }()
+		logWriter = f
 	}
 
-	logger := daemon.NewLogger(logWriter, *jsonLogs)
-	os.Exit(runDaemon(*storePath, logger))
+	return runDaemon(*storePath, daemon.NewLogger(logWriter, *jsonLogs))
 }
 
 func runDaemon(storePath string, logger *slog.Logger) int {
@@ -70,12 +71,7 @@ func runDaemon(storePath string, logger *slog.Logger) int {
 	core := application.New(profilejson.NewRepository(storePath), profilejson.Codec{}, runtime)
 	loadErr := core.Load()
 
-	// daemon.Run owns signal handling (SIGTERM/SIGINT/SIGHUP) internally via
-	// signal.NotifyContext / signal.Notify, so main passes a plain base
-	// context and does not install its own signal handlers.
-	ctx := context.Background()
-
-	err = daemon.Run(ctx, core, loadErr, logger, daemon.Options{})
+	err = daemon.Run(context.Background(), core, loadErr, logger, daemon.Options{})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "wireproxy-daemon: %v\n", err)
 		return 1

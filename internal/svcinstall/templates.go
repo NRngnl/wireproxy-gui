@@ -3,6 +3,7 @@ package svcinstall
 import (
 	"bytes"
 	"embed"
+	"path"
 	"text/template"
 )
 
@@ -43,16 +44,7 @@ func render(name string, in RenderInput) ([]byte, error) {
 		return nil, err
 	}
 	var buf bytes.Buffer
-	// ParseFS names the template after the base filename, not the full
-	// path, so execute by that base name.
-	base := name
-	for i := len(name) - 1; i >= 0; i-- {
-		if name[i] == '/' {
-			base = name[i+1:]
-			break
-		}
-	}
-	err = tmpl.ExecuteTemplate(&buf, base, in)
+	err = tmpl.ExecuteTemplate(&buf, path.Base(name), in)
 	if err != nil {
 		return nil, err
 	}

@@ -556,7 +556,7 @@ func TestRelayWriterGvisorBackpressureAndCancel(t *testing.T) {
 		if writeErr == nil {
 			t.Fatal("expected stalled gVisor write to time out")
 		}
-		if !isTimeoutError(writeErr) {
+		if !IsTimeoutError(writeErr) {
 			t.Fatalf("stalled gVisor write err = %v, want timeout", writeErr)
 		}
 	})

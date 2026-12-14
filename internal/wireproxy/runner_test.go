@@ -193,7 +193,7 @@ func TestStartRejectsInvalidGeneratedConfig(t *testing.T) {
 	runner := newTestRunner()
 	p := profile.New("bad", strings.Replace(sampleConfig(t), "PrivateKey =", "PrivateKey = not-base64 #", 1), 18080)
 
-	err := runner.Start(context.Background(), p)
+	err := runner.Start(t.Context(), p)
 	if !errors.Is(err, ErrConfigInvalid) {
 		t.Fatalf("expected ErrConfigInvalid, got %v", err)
 	}
@@ -223,7 +223,7 @@ func TestStopCancelsRunningProfile(t *testing.T) {
 	runner := newTestRunner()
 	p := profile.New("demo", sampleConfig(t), 18082)
 
-	err := runner.Start(context.Background(), p)
+	err := runner.Start(t.Context(), p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +257,7 @@ func TestStopCancelsProfileDuringStartup(t *testing.T) {
 
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- runner.Start(context.Background(), p)
+		errCh <- runner.Start(t.Context(), p)
 	}()
 
 	deadline := time.After(2 * time.Second)
@@ -298,7 +298,7 @@ func TestStopAfterWireGuardStartBeforeStartedDoesNotEmitStarted(t *testing.T) {
 		return &tunnel{}, nil
 	}
 
-	err := runner.Start(context.Background(), p)
+	err := runner.Start(t.Context(), p)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
@@ -319,12 +319,12 @@ func TestStopAllAndWaitWaitsForServeShutdown(t *testing.T) {
 	}
 	p := profile.New("demo", sampleConfig(t), 18085)
 
-	err := runner.Start(context.Background(), p)
+	err := runner.Start(t.Context(), p)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	err = runner.StopAllAndWait(context.Background())
+	err = runner.StopAllAndWait(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -349,12 +349,12 @@ func TestStopAllAndWaitReturnsContextError(t *testing.T) {
 	}
 	p := profile.New("demo", sampleConfig(t), 18086)
 
-	err := runner.Start(context.Background(), p)
+	err := runner.Start(t.Context(), p)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	waitCtx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
+	waitCtx, cancel := context.WithTimeout(t.Context(), time.Nanosecond)
 	defer cancel()
 	err = runner.StopAllAndWait(waitCtx)
 	if !errors.Is(err, context.DeadlineExceeded) {
@@ -362,7 +362,7 @@ func TestStopAllAndWaitReturnsContextError(t *testing.T) {
 	}
 
 	close(releaseServe)
-	err = runner.StopAllAndWait(context.Background())
+	err = runner.StopAllAndWait(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -375,7 +375,7 @@ func TestServeErrorEmitsErrorEvent(t *testing.T) {
 	}
 	p := profile.New("demo", sampleConfig(t), 18084)
 
-	err := runner.Start(context.Background(), p)
+	err := runner.Start(t.Context(), p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1363,7 +1363,7 @@ func TestStartSocks5UDPAssociateEmitsProfileTaggedEventLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		stopCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
 		_ = runner.StopAllAndWait(stopCtx)
 	}()

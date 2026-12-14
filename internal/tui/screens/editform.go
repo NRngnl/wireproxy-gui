@@ -1,7 +1,9 @@
 package screens
 
 import (
+	"slices"
 	"strconv"
+	"strings"
 
 	"charm.land/huh/v2"
 
@@ -33,9 +35,6 @@ type EditForm struct {
 	tsExitNodeLAN  bool
 	tsEphemeral    bool
 
-	// autoStart, tsAuthenticated, and tsPortForwards preserve fields that
-	// have no dedicated form control in v1 but must not be dropped by
-	// Result() when editing an existing profile.
 	autoStart       bool
 	tsAuthenticated bool
 	tsPortForwards  []profile.PortForward
@@ -82,7 +81,7 @@ func NewEditForm(existing profile.Profile, isNew bool) *EditForm {
 		tsEphemeral:     existing.TailscaleConfig.Ephemeral,
 		autoStart:       existing.AutoStart,
 		tsAuthenticated: existing.TailscaleConfig.Authenticated,
-		tsPortForwards:  existing.TailscaleConfig.PortForwards,
+		tsPortForwards:  slices.Clone(existing.TailscaleConfig.PortForwards),
 	}
 
 	f.form = huh.NewForm(
@@ -90,12 +89,7 @@ func NewEditForm(existing profile.Profile, isNew bool) *EditForm {
 			huh.NewInput().
 				Title("Name").
 				Value(&f.name).
-				Validate(func(s string) error {
-					if trimmedEmpty(s) {
-						return profile.ErrProfileNameRequired
-					}
-					return nil
-				}),
+				Validate(requireNonEmpty(profile.ErrProfileNameRequired)),
 			huh.NewSelect[string]().
 				Title("Backend").
 				Options(
@@ -106,12 +100,7 @@ func NewEditForm(existing profile.Profile, isNew bool) *EditForm {
 			huh.NewInput().
 				Title("SOCKS5 host").
 				Value(&f.socksHost).
-				Validate(func(s string) error {
-					if trimmedEmpty(s) {
-						return profile.ErrSocksHostRequired
-					}
-					return nil
-				}),
+				Validate(requireNonEmpty(profile.ErrSocksHostRequired)),
 			huh.NewInput().
 				Title("SOCKS5 port").
 				Value(&f.socksPort).
@@ -148,14 +137,13 @@ func NewEditForm(existing profile.Profile, isNew bool) *EditForm {
 	return f
 }
 
-// trimmedEmpty reports whether s contains only whitespace or nothing.
-func trimmedEmpty(s string) bool {
-	for _, r := range s {
-		if r != ' ' && r != '\t' && r != '\n' && r != '\r' {
-			return false
+func requireNonEmpty(err error) func(string) error {
+	return func(s string) error {
+		if strings.TrimSpace(s) == "" {
+			return err
 		}
+		return nil
 	}
-	return true
 }
 
 // Form returns the underlying huh.Form for embedding in a Bubble Tea
@@ -202,7 +190,7 @@ func (f *EditForm) Result() profile.Profile {
 			AutoExitNode:           f.tsAutoExitNode,
 			ExitNodeAllowLANAccess: f.tsExitNodeLAN,
 			Ephemeral:              f.tsEphemeral,
-			PortForwards:           f.tsPortForwards,
+			PortForwards:           slices.Clone(f.tsPortForwards),
 		}
 	}
 

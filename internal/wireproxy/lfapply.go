@@ -13,7 +13,6 @@ import (
 	"github.com/NRngnl/wireproxy-gui/internal/localforward"
 	"github.com/NRngnl/wireproxy-gui/internal/profile"
 	"github.com/NRngnl/wireproxy-gui/internal/socksconn"
-	upstream "github.com/windtf/wireproxy"
 )
 
 var errNamedTargetNeedsDNS = errors.New("local forward target is a name but the WireGuard config has no DNS; set DNS in the WireGuard config or use an IP")
@@ -55,30 +54,6 @@ func tunDialer(ctx context.Context, tun *tunnel, timeout time.Duration) localfor
 	return localforward.Dialer{TCP: dial("tcp"), UDP: dial("udp")}
 }
 
-func tunnelHasIPv4(conf *upstream.DeviceConfig) bool {
-	if conf == nil {
-		return false
-	}
-	for _, addr := range conf.Endpoint {
-		if addr.Is4() || addr.Is4In6() {
-			return true
-		}
-	}
-	return false
-}
-
-func tunnelHasIPv6(conf *upstream.DeviceConfig) bool {
-	if conf == nil {
-		return false
-	}
-	for _, addr := range conf.Endpoint {
-		if addr.Is6() && !addr.Is4In6() {
-			return true
-		}
-	}
-	return false
-}
-
 func (p *process) startLocalForwards(ctx context.Context, tun *tunnel, timeouts socksconn.Timeouts, rules []profile.LocalForward, changed func()) {
 	set := localforward.New(ctx, tunDialer(ctx, tun, timeouts.WithDefaults().Dial), timeouts, changed)
 	p.mu.Lock()
@@ -95,9 +70,7 @@ func (p *process) startLocalForwards(ctx context.Context, tun *tunnel, timeouts 
 }
 
 func (r *Runner) localForwardSet(profileID string) *localforward.Set {
-	r.mu.Lock()
-	proc := r.procs[strings.TrimSpace(profileID)]
-	r.mu.Unlock()
+	proc := r.process(strings.TrimSpace(profileID))
 	if proc == nil {
 		return nil
 	}

@@ -120,15 +120,11 @@ func (s *Service) editLocalForwards(ctx context.Context, profileID string, edit 
 		s.mu.Unlock()
 		return err
 	}
-	updated.Touch()
-	next := cloneProfiles(s.profiles)
-	next[index] = updated
-	err = s.repository.Save(next)
+	err = s.saveProfileAtLocked(index, updated)
 	if err != nil {
 		s.mu.Unlock()
 		return err
 	}
-	s.profiles = next
 	s.appendLogLocked(profileID, time.Now(), "saved local forwards")
 	s.mu.Unlock()
 	err = s.syncLocalForwards(ctx, profileID)

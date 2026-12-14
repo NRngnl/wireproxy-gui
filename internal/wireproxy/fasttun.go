@@ -171,30 +171,22 @@ func createFastNetTUN(localAddresses, dnsServers []netip.Addr, mtu int) (tun.Dev
 }
 
 func configureFastTCPStack(s *stack.Stack) error {
-	cubicOpt := tcpip.CongestionControlOption("cubic")
-	sackOpt := tcpip.TCPSACKEnabled(true)
-	delayOpt := tcpip.TCPDelayEnabled(false)
-	moderateOpt := tcpip.TCPModerateReceiveBufferOption(true)
-	rxBufOpt := tcpip.TCPReceiveBufferSizeRangeOption{
-		Min:     tcp.MinBufferSize,
-		Default: tcp.DefaultReceiveBufferSize,
-		Max:     fastTUNTCPRXMaxBuf,
-	}
-	txBufOpt := tcpip.TCPSendBufferSizeRangeOption{
-		Min:     tcp.MinBufferSize,
-		Default: tcp.DefaultSendBufferSize,
-		Max:     fastTUNTCPTXMaxBuf,
-	}
-	recoveryOpt := tcpip.TCPRecovery(0)
-
 	options := [...]tcpip.SettableTransportProtocolOption{
-		&cubicOpt,
-		&sackOpt,
-		&delayOpt,
-		&moderateOpt,
-		&rxBufOpt,
-		&txBufOpt,
-		&recoveryOpt,
+		new(tcpip.CongestionControlOption("cubic")),
+		new(tcpip.TCPSACKEnabled(true)),
+		new(tcpip.TCPDelayEnabled(false)),
+		new(tcpip.TCPModerateReceiveBufferOption(true)),
+		&tcpip.TCPReceiveBufferSizeRangeOption{
+			Min:     tcp.MinBufferSize,
+			Default: tcp.DefaultReceiveBufferSize,
+			Max:     fastTUNTCPRXMaxBuf,
+		},
+		&tcpip.TCPSendBufferSizeRangeOption{
+			Min:     tcp.MinBufferSize,
+			Default: tcp.DefaultSendBufferSize,
+			Max:     fastTUNTCPTXMaxBuf,
+		},
+		new(tcpip.TCPRecovery(0)),
 	}
 	for _, opt := range options {
 		tcpipErr := s.SetTransportProtocolOption(tcp.ProtocolNumber, opt)

@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/NRngnl/wireproxy-gui/internal/application"
@@ -27,34 +26,6 @@ func backendKindLabel(kind profile.BackendKind) string {
 		return tr("Tailscale")
 	}
 	return tr("WireGuard")
-}
-
-func trayStatusConnected(status string) bool {
-	return status == "running"
-}
-
-func trayStatusActive(status string) bool {
-	switch status {
-	case "starting", "running", "stopping":
-		return true
-	default:
-		return false
-	}
-}
-
-func trayStatusText(status string) string {
-	switch status {
-	case "running":
-		return tr("connected")
-	case "starting":
-		return tr("connecting")
-	case "stopping":
-		return tr("disconnecting")
-	case "error":
-		return tr("error")
-	default:
-		return tr("disconnected")
-	}
 }
 
 func statusTitleText(status string) string {
@@ -92,7 +63,7 @@ func profilesSummaryText(profiles []profile.Profile, status func(string) string)
 	}
 	connected := 0
 	for _, item := range profiles {
-		if trayStatusConnected(status(item.ID)) {
+		if status(item.ID) == "running" {
 			connected++
 		}
 	}
@@ -146,7 +117,7 @@ func profileLogText(entries []application.LogEntry) string {
 		if strings.TrimSpace(entry.Message) == "" {
 			continue
 		}
-		lines = append(lines, fmt.Sprintf("%s  %s", entry.At.Format("15:04:05"), localizedLogMessage(entry.Message)))
+		lines = append(lines, entry.At.Format("15:04:05")+"  "+localizedText(entry.Message))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -174,10 +145,6 @@ func usageGuideText() string {
 		paragraphs = append(paragraphs, tr(paragraph))
 	}
 	return strings.Join(paragraphs, "\n\n")
-}
-
-func localizedLogMessage(message string) string {
-	return localizedText(message)
 }
 
 func safeFileName(name string) string {

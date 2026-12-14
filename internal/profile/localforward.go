@@ -36,13 +36,10 @@ func (f LocalForward) Key() LocalForwardKey {
 // Normalize trims the rule, defaults the protocol to tcp, turns a bare listen port into 127.0.0.1:<port>
 // and writes the listen address and target port in canonical form.
 func (f *LocalForward) Normalize() {
-	f.Protocol = PortForwardProtocol(strings.ToLower(strings.TrimSpace(string(f.Protocol))))
-	if f.Protocol == "" {
-		f.Protocol = PortForwardTCP
-	}
+	f.Protocol = normalizePortForwardProtocol(f.Protocol)
 	f.TargetAddr = canonicalHostPort(strings.TrimSpace(f.TargetAddr), false)
 	listen := strings.TrimSpace(f.ListenAddr)
-	if validPort(listen) {
+	if _, ok := parsePort(listen); ok {
 		listen = net.JoinHostPort(DefaultSocksHost, listen)
 	}
 	f.ListenAddr = canonicalHostPort(listen, true)
@@ -50,10 +47,10 @@ func (f *LocalForward) Normalize() {
 
 func canonicalHostPort(addr string, ipHost bool) string {
 	host, port, err := net.SplitHostPort(addr)
-	if err != nil || !validPort(port) {
+	number, ok := parsePort(port)
+	if err != nil || !ok {
 		return addr
 	}
-	number, _ := strconv.Atoi(port)
 	ip, parseErr := netip.ParseAddr(host)
 	if parseErr == nil && ip.Zone() == "" {
 		host = ip.Unmap().String()
@@ -85,15 +82,19 @@ func (f LocalForward) Validate() error {
 		errs = append(errs, ErrLocalForwardListenInvalid)
 	}
 	host, port, err := net.SplitHostPort(f.TargetAddr)
-	if err != nil || !validTargetHost(host) || !validPort(port) {
+	_, portOK := parsePort(port)
+	if err != nil || !validTargetHost(host) || !portOK {
 		errs = append(errs, ErrLocalForwardTargetInvalid)
 	}
 	return errors.Join(errs...)
 }
 
-func validPort(s string) bool {
+func parsePort(s string) (int, bool) {
 	n, err := strconv.ParseUint(s, 10, 16)
-	return err == nil && n >= 1
+	if err != nil || n < 1 {
+		return 0, false
+	}
+	return int(n), true
 }
 
 func validTargetHost(host string) bool {
@@ -115,7 +116,8 @@ func validTargetHost(host string) bool {
 
 func validListenAddr(addr string) bool {
 	host, port, err := net.SplitHostPort(addr)
-	if err != nil || !validPort(port) {
+	_, portOK := parsePort(port)
+	if err != nil || !portOK {
 		return false
 	}
 	ip, err := netip.ParseAddr(host)
@@ -124,10 +126,6 @@ func validListenAddr(addr string) bool {
 
 // ValidateLocalForwards reports every invalid, duplicate or SOCKS5-clashing local forward of p.
 func (p Profile) ValidateLocalForwards() error {
-	return validateLocalForwards(p)
-}
-
-func validateLocalForwards(p Profile) error {
 	var errs []error
 	seen := map[LocalForwardKey]bool{}
 	for _, rule := range p.LocalForwards {
@@ -172,17 +170,4 @@ func coversAddr(wild, other netip.Addr) bool {
 		return false
 	}
 	return wild.Is6() || other.Is4()
-}
-
-func localForwardsEqual(a, b []LocalForward) bool {
-	return len(a) == len(b) && (len(a) == 0 || equalForwards(a, b))
-}
-
-func equalForwards(a, b []LocalForward) bool {
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }

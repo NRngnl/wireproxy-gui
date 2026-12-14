@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 
@@ -139,7 +140,7 @@ func drainClientReader(client net.Conn, request *socks5.Request) ([]byte, net.Co
 			if err != nil {
 				return nil, client, err
 			}
-			initial = append([]byte(nil), peeked...)
+			initial = slices.Clone(peeked)
 			_, _ = br.Discard(n)
 		}
 		request.Reader = nil
@@ -162,19 +163,19 @@ func drainClientReader(client net.Conn, request *socks5.Request) ([]byte, net.Co
 }
 
 func sameReaderConn(client net.Conn, reader io.Reader) bool {
-	if c, ok := client.(*Conn); ok {
-		r, rOK := reader.(*Conn)
-		return rOK && c == r
+	switch c := client.(type) {
+	case *Conn:
+		r, ok := reader.(*Conn)
+		return ok && c == r
+	case *net.TCPConn:
+		r, ok := reader.(*net.TCPConn)
+		return ok && c == r
+	case *gonet.TCPConn:
+		r, ok := reader.(*gonet.TCPConn)
+		return ok && c == r
+	default:
+		return false
 	}
-	if c, ok := client.(*net.TCPConn); ok {
-		r, rOK := reader.(*net.TCPConn)
-		return rOK && c == r
-	}
-	if c, ok := client.(*gonet.TCPConn); ok {
-		r, rOK := reader.(*gonet.TCPConn)
-		return rOK && c == r
-	}
-	return false
 }
 
 type readerConn struct {

@@ -140,15 +140,8 @@ func (p *ServicePanel) View() string {
 func statusHeader(p *ServicePanel) string {
 	return fmt.Sprintf(
 		"Installed: %v   Enabled: %v   Running: %v\n%s\n\n",
-		p.Status.Installed, p.Status.Enabled, p.Status.Running, statusDetail(p.Status),
+		p.Status.Installed, p.Status.Enabled, p.Status.Running, p.Status.Detail,
 	)
-}
-
-func statusDetail(s svcinstall.Status) string {
-	if s.Detail == "" {
-		return ""
-	}
-	return s.Detail
 }
 
 // HandleKey processes a key press against the current panel state and
@@ -157,14 +150,7 @@ func statusDetail(s svcinstall.Status) string {
 // close; when none are true and close is false, the key was consumed
 // without producing an action (e.g. while Loading or Busy).
 func (p *ServicePanel) HandleKey(msg tea.KeyPressMsg) (install, uninstall, forceInstall, closePanel bool) {
-	if !p.Supported {
-		return false, false, false, true
-	}
-	// esc always closes the panel, even while a Status/Install/Uninstall
-	// call is in flight: the pending tea.Cmd still runs to completion, but
-	// its result is discarded (see model.go's serviceGen) since the panel
-	// it was fetched for is no longer open.
-	if msg.String() == "esc" {
+	if !p.Supported || msg.String() == "esc" {
 		return false, false, false, true
 	}
 	if p.Loading || p.Busy {
@@ -174,7 +160,6 @@ func (p *ServicePanel) HandleKey(msg tea.KeyPressMsg) (install, uninstall, force
 	confirmed := msg.String() == "y" || msg.String() == "Y"
 
 	if p.Err != nil && !p.LockErr {
-		// A plain (non-lock) error: any key closes.
 		return false, false, false, true
 	}
 

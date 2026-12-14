@@ -9,8 +9,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/NRngnl/wireproxy-gui/internal/socksconn"
 )
 
 func TestLookupTunnelReturnsARecordWithTTL(t *testing.T) {
@@ -249,20 +247,6 @@ func TestBoundedResolverServesCacheHitsWithoutResolving(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatalf("literal Resolve triggered lookup: calls = %d", calls.Load())
 	}
-}
-
-func TestSocksBufferPool(t *testing.T) {
-	buf := sharedSocksBufferPool.Get()
-	if len(buf) != 0 || cap(buf) != socksconn.BufferSize {
-		t.Fatalf("Get() = len %d cap %d, want 0/%d", len(buf), cap(buf), socksconn.BufferSize)
-	}
-	sharedSocksBufferPool.Put(buf)
-	sharedSocksBufferPool.Put(make([]byte, 0, 16))
-	buf2 := sharedSocksBufferPool.Get()
-	if len(buf2) != 0 || cap(buf2) != socksconn.BufferSize {
-		t.Fatalf("second Get() = len %d cap %d, want 0/%d", len(buf2), cap(buf2), socksconn.BufferSize)
-	}
-	sharedSocksBufferPool.Put(buf2)
 }
 
 func TestLookupTunnelStrategyPrefersIPv6AndFallsBackToIPv4(t *testing.T) {

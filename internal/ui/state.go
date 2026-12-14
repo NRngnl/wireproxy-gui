@@ -96,6 +96,25 @@ func (w *workbench) size() theme.Size {
 	return theme.Middle
 }
 
+func (w *workbench) isNarrow() bool {
+	return w.width > 0 && w.width < narrowBelow
+}
+
+func (w *workbench) selectedProfileID() string {
+	id, _ := w.selectedID.Load().(string)
+	return id
+}
+
+func (w *workbench) setNotice(title string, err error) {
+	w.notice = displayErrorText(title, err)
+	w.noticeShut = false
+}
+
+func (w *workbench) setInfo(msg string) {
+	w.info = msg
+	w.infoShut = false
+}
+
 func (w *workbench) selectProfile(id string) {
 	w.selectedID.Store(id)
 	select {
@@ -142,8 +161,7 @@ func (w *workbench) observe(ctx context.Context) {
 }
 
 func (w *workbench) publish(change application.Change) {
-	id, _ := w.selectedID.Load().(string)
-	frame := readFrame(w.core, id)
+	frame := readFrame(w.core, w.selectedProfileID())
 	w.window.Update(func() { w.apply(frame, change) })
 }
 
@@ -153,8 +171,7 @@ func (w *workbench) apply(frame presentationFrame, change application.Change) {
 		w.draft.AuthKey = ""
 	}
 	if change.Err != nil {
-		w.notice = displayErrorText(operationErrorTitle(change.Operation), change.Err)
-		w.noticeShut = false
+		w.setNotice(operationErrorTitle(change.Operation), change.Err)
 	}
 	if w.onChange != nil {
 		w.onChange()
@@ -165,10 +182,7 @@ func (w *workbench) report(title string, err error) {
 	if err == nil {
 		return
 	}
-	w.window.Update(func() {
-		w.notice = displayErrorText(title, err)
-		w.noticeShut = false
-	})
+	w.window.Update(func() { w.setNotice(title, err) })
 }
 
 func (w *workbench) applyLook(c *ui.Context) {

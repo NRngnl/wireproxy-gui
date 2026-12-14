@@ -15,18 +15,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/ports"
 )
 
-func freeUDPAddr(t *testing.T) string {
-	t.Helper()
-	var lc net.ListenConfig
-	pc, err := lc.ListenPacket(t.Context(), "udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := pc.LocalAddr().String()
-	_ = pc.Close()
-	return addr
-}
-
 func waitRuleErr(t *testing.T, set *Set, key profile.LocalForwardKey, want string) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
@@ -55,22 +43,7 @@ func TestForwardPortShareRefusesExcessAndReportsError(t *testing.T) {
 		t.Fatalf("default tcp limit = %d, want in [1, %d]", got, maxWant)
 	}
 
-	var lc net.ListenConfig
-	udpEcho, err := lc.ListenPacket(t.Context(), "udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer udpEcho.Close()
-	go func() {
-		buf := make([]byte, 256)
-		for {
-			n, from, rerr := udpEcho.ReadFrom(buf)
-			if rerr != nil {
-				return
-			}
-			_, _ = udpEcho.WriteTo(buf[:n], from)
-		}
-	}()
+	udpEcho := startUDPEcho(t)
 	tcpTarget := echoServer(t)
 
 	var d net.Dialer

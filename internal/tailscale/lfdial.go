@@ -10,6 +10,7 @@ import (
 
 	"github.com/NRngnl/wireproxy-gui/internal/connection"
 	"github.com/NRngnl/wireproxy-gui/internal/localforward"
+	"github.com/NRngnl/wireproxy-gui/internal/socksconn"
 	"tailscale.com/wgengine/netstack"
 )
 
@@ -47,7 +48,7 @@ func (n *realNode) DialUserspace(ctx context.Context, network string, remote net
 	if err != nil {
 		return nil, err
 	}
-	tuneTailnetTCP(conn)
+	socksconn.TuneTCPConn(conn)
 	return conn, nil
 }
 

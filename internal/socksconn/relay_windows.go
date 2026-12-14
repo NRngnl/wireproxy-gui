@@ -7,33 +7,37 @@ import (
 	"syscall"
 )
 
+type readWaiter struct {
+	ready bool
+}
+
+func (w *readWaiter) wait(uintptr) bool {
+	if w.ready {
+		return true
+	}
+	w.ready = true
+	return false
+}
+
 func copyFromOS(dst, src *Conn, rawConn syscall.RawConn) {
 	rw := newRelayWriter(dst)
 	defer rw.close()
 
-	var ready bool
-	waitFn := func(uintptr) bool {
-		if ready {
-			return true
-		}
-		ready = true
-		return false
-	}
+	var waiter readWaiter
+	waitFn := waiter.wait
 
 	for {
 		err := src.idle.beforeRead(src.Conn)
 		if err != nil {
 			return
 		}
-		ready = false
+		waiter.ready = false
 
 		rawErr := rawConn.Read(waitFn)
 		if rawErr != nil {
-			if isTimeoutError(rawErr) {
-				retry, retryErr := src.idle.retryReadDeadline(src.Conn)
-				if retryErr == nil && retry {
-					continue
-				}
+			retry, retryErr := src.idle.shouldRetryRead(src.Conn, rawErr)
+			if retryErr == nil && retry {
+				continue
 			}
 			return
 		}
@@ -64,14 +68,8 @@ func readOSUDPReplies(
 	onReadErr func(error),
 ) {
 	hdrLen := len(headerCopy)
-	var ready bool
-	waitFn := func(uintptr) bool {
-		if ready {
-			return true
-		}
-		ready = true
-		return false
-	}
+	var waiter readWaiter
+	waitFn := waiter.wait
 
 	for {
 		var deadlineNs int64
@@ -83,24 +81,16 @@ func readOSUDPReplies(
 			}
 			deadlineNs = udpConn.idle.readDeadlineNs.Load()
 		}
-		ready = false
+		waiter.ready = false
 
 		rawErr := rawConn.Read(waitFn)
 		if rawErr != nil {
 			if udpConn != nil {
-				nowNs := udpConn.idle.elapsedNs()
-				if deadlineNs != 0 && nowNs >= deadlineNs && isTimeoutError(rawErr) {
-					retry, retryErr := udpConn.idle.retryReadDeadline(udpConn.Conn)
-					if retryErr != nil {
-						onReadErr(retryErr)
-						return
-					}
-					if retry {
-						continue
-					}
-					onReadErr(normalizeUDPIdleTimeout(rawErr))
-					return
+				retry, err := udpConn.handleReadTimeout(deadlineNs, rawErr)
+				if retry {
+					continue
 				}
+				rawErr = err
 			}
 			onReadErr(rawErr)
 			return

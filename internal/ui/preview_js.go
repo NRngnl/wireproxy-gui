@@ -38,8 +38,7 @@ func Preview(core Application, opts PreviewOptions) error {
 	case "edit":
 		w.lf.load(profile.LocalForward{Protocol: profile.PortForwardTCP, ListenAddr: "127.0.0.1:2222", TargetAddr: "remote-pc:22"})
 	case "remove":
-		key := profile.LocalForwardKey{Protocol: profile.PortForwardTCP, ListenAddr: "127.0.0.1:2222"}
-		w.lf.Remove, w.lf.Removing = &key, true
+		w.lf.Remove, w.lf.Removing = new(profile.LocalForwardKey{Protocol: profile.PortForwardTCP, ListenAddr: "127.0.0.1:2222"}), true
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"golang.org/x/term"
 
 	"github.com/NRngnl/wireproxy-gui/internal/application"
 	"github.com/NRngnl/wireproxy-gui/internal/buildinfo"
 	"github.com/NRngnl/wireproxy-gui/internal/lock"
+	"github.com/NRngnl/wireproxy-gui/internal/profile"
 	"github.com/NRngnl/wireproxy-gui/internal/profilejson"
 	"github.com/NRngnl/wireproxy-gui/internal/runner"
 	"github.com/NRngnl/wireproxy-gui/internal/tailscale"
@@ -95,19 +97,20 @@ func runList(core *application.Service) int {
 	fmt.Fprintln(w, "NAME\tSTATUS\tBIND ADDRESS\tKIND")
 	for _, p := range profiles {
 		status := core.Status(p.ID)
-		bind := fmt.Sprintf("%s:%d", p.SocksHost, p.SocksPort)
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", p.Name, status, bind, p.Kind)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", p.Name, status, p.BindAddress(), p.Kind)
 	}
 	return exitOK
 }
 
 func findProfileByName(core *application.Service, name string) (string, bool) {
-	for _, p := range core.Profiles() {
-		if p.Name == name {
-			return p.ID, true
-		}
+	profiles := core.Profiles()
+	idx := slices.IndexFunc(profiles, func(p profile.Profile) bool {
+		return p.Name == name
+	})
+	if idx < 0 {
+		return "", false
 	}
-	return "", false
+	return profiles[idx].ID, true
 }
 
 func runConnect(core *application.Service, name string) int {

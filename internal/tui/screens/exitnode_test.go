@@ -64,7 +64,7 @@ func (f fakeExitNodeSource) ExitNodes(_ context.Context, _ string) ([]connection
 
 func TestLoadExitNodesCmdSuccess(t *testing.T) {
 	nodes := []connection.ExitNode{{ID: "n1", Name: "node-one"}}
-	cmd := LoadExitNodesCmd(context.Background(), fakeExitNodeSource{nodes: nodes}, "profile-1")
+	cmd := LoadExitNodesCmd(t.Context(), fakeExitNodeSource{nodes: nodes}, "profile-1")
 
 	msg := cmd()
 	loaded, ok := msg.(ExitNodesLoadedMsg)
@@ -81,7 +81,7 @@ func TestLoadExitNodesCmdSuccess(t *testing.T) {
 
 func TestLoadExitNodesCmdError(t *testing.T) {
 	wantErr := errBoom
-	cmd := LoadExitNodesCmd(context.Background(), fakeExitNodeSource{err: wantErr}, "profile-1")
+	cmd := LoadExitNodesCmd(t.Context(), fakeExitNodeSource{err: wantErr}, "profile-1")
 
 	msg := cmd()
 	errMsg, ok := msg.(ExitNodesErrMsg)

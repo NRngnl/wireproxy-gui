@@ -7,7 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -85,7 +85,7 @@ func assertAllowedInternalImports(t *testing.T, root, packageName string, allowe
 		}
 	}
 	if len(violations) > 0 {
-		sort.Strings(violations)
+		slices.Sort(violations)
 		t.Fatalf("package crosses its architecture boundary:\n%s", strings.Join(violations, "\n"))
 	}
 }

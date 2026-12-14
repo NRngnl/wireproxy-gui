@@ -9,12 +9,8 @@ import (
 // connected). It does not depend on bubbles/huh: pressing 'y' or 'Y'
 // confirms, any other key (including esc) cancels.
 type Confirm struct {
-	// Message is the prompt text shown to the user, e.g.
-	// "Delete profile \"foo\"? (y/N)".
 	Message string
 
-	// resolved and confirmed record the outcome once a key has been
-	// handled; Resolved reports whether HandleKey has produced an answer.
 	resolved  bool
 	confirmed bool
 }
@@ -29,14 +25,8 @@ func NewConfirm(message string) *Confirm {
 // Confirm's state is fixed; callers should discard it after reading the
 // result.
 func (c *Confirm) HandleKey(msg tea.KeyPressMsg) (resolved bool, confirmed bool) {
-	switch msg.String() {
-	case "y", "Y":
-		c.resolved = true
-		c.confirmed = true
-	default:
-		c.resolved = true
-		c.confirmed = false
-	}
+	c.resolved = true
+	c.confirmed = msg.String() == "y" || msg.String() == "Y"
 	return c.resolved, c.confirmed
 }
 

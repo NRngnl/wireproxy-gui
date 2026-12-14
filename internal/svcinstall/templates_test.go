@@ -1,8 +1,10 @@
 package svcinstall
 
 import (
-	"context"
+	"bytes"
 	"encoding/xml"
+	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,9 +13,6 @@ import (
 	"testing"
 )
 
-// fixedRenderInput is the deterministic input used for golden-file
-// comparisons. Its values are arbitrary but fixed so re-running the
-// tests always reproduces byte-identical output.
 func fixedRenderInput() RenderInput {
 	return RenderInput{
 		DaemonBinaryPath: "/opt/wireproxy/wireproxy-daemon",
@@ -35,7 +34,7 @@ func TestRenderSystemdUnit_Golden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reading golden file: %v", err)
 	}
-	if !bytesEqual(got, want) {
+	if !bytes.Equal(got, want) {
 		t.Fatalf("rendered systemd unit does not match golden file.\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
 }
@@ -49,13 +48,9 @@ func TestRenderLaunchdPlist_Golden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reading golden file: %v", err)
 	}
-	if !bytesEqual(got, want) {
+	if !bytes.Equal(got, want) {
 		t.Fatalf("rendered launchd plist does not match golden file.\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
-}
-
-func bytesEqual(a, b []byte) bool {
-	return string(a) == string(b)
 }
 
 // TestRenderedPlist_IsWellFormedXML verifies the rendered plist is
@@ -67,18 +62,13 @@ func TestRenderedPlist_IsWellFormedXML(t *testing.T) {
 		t.Fatalf("RenderLaunchdPlist: %v", err)
 	}
 
-	// encoding/xml's Decoder does not natively validate a DOCTYPE
-	// against an external DTD (nor should a unit test require network
-	// access to fetch Apple's DTD), so strip the DOCTYPE line before
-	// decoding and just confirm the remaining document is well-formed
-	// XML with balanced, correctly nested tags.
 	stripped := stripDoctype(string(got))
 
 	dec := xml.NewDecoder(strings.NewReader(stripped))
 	for {
 		_, err := dec.Token()
 		if err != nil {
-			if err.Error() == "EOF" {
+			if errors.Is(err, io.EOF) {
 				break
 			}
 			t.Fatalf("rendered plist is not well-formed XML: %v", err)
@@ -123,7 +113,7 @@ func TestRenderedPlist_PlutilLint(t *testing.T) {
 		t.Fatalf("writing rendered plist for plutil: %v", err)
 	}
 
-	out, err := exec.CommandContext(context.Background(), "plutil", "-lint", path).CombinedOutput()
+	out, err := exec.CommandContext(t.Context(), "plutil", "-lint", path).CombinedOutput()
 	if err != nil {
 		t.Fatalf("plutil -lint failed: %v\n%s", err, out)
 	}
@@ -159,8 +149,6 @@ func TestRender_SpecialCharactersInFields(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RenderLaunchdPlist with space in StorePath: %v", err)
 	}
-	// launchd's ProgramArguments is an array of separate strings, so a
-	// space inside StorePath needs no quoting at all here.
 	if !strings.Contains(string(plist), "<string>/home/test user/.config/wireproxy-gui/profiles.json</string>") {
 		t.Errorf("expected plist array element to preserve the space unquoted, got:\n%s", plist)
 	}

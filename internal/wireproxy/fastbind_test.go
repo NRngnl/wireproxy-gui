@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/NRngnl/wireproxy-gui/internal/socksconn"
 	upstream "github.com/windtf/wireproxy"
 	"golang.org/x/crypto/curve25519"
 	"golang.zx2c4.com/wireguard/conn"
@@ -186,7 +187,7 @@ func TestStartWireguardTunnelPrewarmsZeroKeepalivePeer(t *testing.T) {
 	privA, pubA := generateTestWGKeyPair(t)
 	privB, pubB := generateTestWGKeyPair(t)
 
-	tunDevB, _, err := createTunnelDevice([]netip.Addr{netip.MustParseAddr("10.88.0.2")}, nil, 1420)
+	tunDevB, _, err := createFastNetTUN([]netip.Addr{netip.MustParseAddr("10.88.0.2")}, nil, 1420)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -351,9 +352,7 @@ func BenchmarkBindSendBatch16(b *testing.B) {
 				b.Fatal(err)
 			}
 			defer sink.Close()
-			if uc, ok := sink.(*net.UDPConn); ok {
-				tuneUDPSocketBuffers(uc)
-			}
+			socksconn.TuneUDPConn(sink)
 
 			ep, err := tx.ParseEndpoint(sink.LocalAddr().String())
 			if err != nil {

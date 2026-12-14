@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 
 	"github.com/NRngnl/wireproxy-gui/internal/socksconn"
@@ -21,24 +22,16 @@ var replyBuffers = sync.Pool{New: func() any {
 }}
 
 type udpSession struct {
-	conn         udpSessionConn
-	pending      [][]byte
-	pendingBytes int
+	conn    udpSessionConn
+	pending socksconn.PendingPackets
 }
 
 func (s *udpSession) enqueue(p []byte) {
-	if len(s.pending) >= udpPendingPackets || s.pendingBytes+len(p) > udpPendingBytes {
-		return
-	}
-	s.pending = append(s.pending, append([]byte(nil), p...))
-	s.pendingBytes += len(p)
+	s.pending.Enqueue(p, udpPendingPackets, udpPendingBytes)
 }
 
 func (s *udpSession) takePending() [][]byte {
-	pending := s.pending
-	s.pending = nil
-	s.pendingBytes = 0
-	return pending
+	return s.pending.Take()
 }
 
 type udpPacketConn interface {
@@ -201,7 +194,7 @@ func (s *Set) serveUDP(ctx context.Context, e *entry, packetConn net.PacketConn)
 		}
 		sess := &udpSession{}
 		sessions[key] = sess
-		payload := append([]byte(nil), first...)
+		payload := slices.Clone(first)
 		wg.Go(func() {
 			defer s.udpBudget.release()
 			initial := payload

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1040,7 +1041,7 @@ func TestAssociateHandlerGvisorTargetEchoAndIdleExpiry(t *testing.T) {
 	pkt := []byte{0, 0, 0, statute.ATYPIPv4, 10, 0, 0, 1, byte(dstPort >> 8), byte(dstPort & 0xff)}
 	sendAndEcho := func(payload string) {
 		t.Helper()
-		_, wErr := client.Write(append(append([]byte(nil), pkt...), payload...))
+		_, wErr := client.Write(append(slices.Clone(pkt), payload...))
 		if wErr != nil {
 			t.Fatal(wErr)
 		}

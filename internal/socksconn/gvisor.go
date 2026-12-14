@@ -10,14 +10,18 @@ import (
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
-const (
-	maxUnwrapDepth      = 8
-	udpSocketBufferSize = 4 * 1024 * 1024
-)
+const maxUnwrapDepth = 8
 
 var (
 	tcpipEndpointType = reflect.TypeFor[tcpip.Endpoint]()
 	waiterQueueType   = reflect.TypeFor[*waiter.Queue]()
+
+	udpSocketBufferLadder = [...]int{
+		7 << 20,
+		4 << 20,
+		2 << 20,
+		1 << 20,
+	}
 )
 
 func unwrapConn(conn net.Conn) net.Conn {
@@ -82,10 +86,8 @@ func TuneTCPConn(conn net.Conn) {
 		return
 	}
 	if ep, _, ok := GvisorEndpoint(conn); ok {
-		idle := tcpip.KeepaliveIdleOption(keepAlivePeriod)
-		interval := tcpip.KeepaliveIntervalOption(keepAlivePeriod)
-		_ = ep.SetSockOpt(&idle)
-		_ = ep.SetSockOpt(&interval)
+		_ = ep.SetSockOpt(new(tcpip.KeepaliveIdleOption(keepAlivePeriod)))
+		_ = ep.SetSockOpt(new(tcpip.KeepaliveIntervalOption(keepAlivePeriod)))
 		opts := ep.SocketOptions()
 		opts.SetKeepAlive(true)
 		opts.SetDelayOption(false)
@@ -130,15 +132,24 @@ func TuneTCPConn(conn net.Conn) {
 }
 
 // TuneUDPConn applies best-effort socket buffer sizing to conn for
-// high-throughput UDP relays.
+// high-throughput UDP relays, stepping down from 7 MiB to 1 MiB independently
+// for read and write buffers.
 func TuneUDPConn(conn net.PacketConn) {
 	if conn == nil {
 		return
 	}
 	if rb, ok := conn.(interface{ SetReadBuffer(int) error }); ok {
-		_ = rb.SetReadBuffer(udpSocketBufferSize)
+		for _, size := range udpSocketBufferLadder {
+			if rb.SetReadBuffer(size) == nil {
+				break
+			}
+		}
 	}
 	if wb, ok := conn.(interface{ SetWriteBuffer(int) error }); ok {
-		_ = wb.SetWriteBuffer(udpSocketBufferSize)
+		for _, size := range udpSocketBufferLadder {
+			if wb.SetWriteBuffer(size) == nil {
+				break
+			}
+		}
 	}
 }

@@ -90,15 +90,11 @@ func (f *fixture) AddLocalForward(_ context.Context, id string, r profile.LocalF
 
 func (f *fixture) UpdateLocalForward(_ context.Context, id string, old profile.LocalForwardKey, r profile.LocalForward) error {
 	return f.mutate(id, func(p *profile.Profile) error {
-		for i := range p.LocalForwards {
-			if p.LocalForwards[i].Key() == old {
-				p.LocalForwards[i] = r
-			}
+		if i := slices.IndexFunc(p.LocalForwards, func(o profile.LocalForward) bool { return o.Key() == old }); i >= 0 {
+			p.LocalForwards[i] = r
 		}
-		for i := range f.states[id] {
-			if f.states[id][i].Key == old {
-				f.states[id][i] = application.LocalForwardState{Key: r.Key(), Status: application.LocalForwardActive}
-			}
+		if i := slices.IndexFunc(f.states[id], func(s application.LocalForwardState) bool { return s.Key == old }); i >= 0 {
+			f.states[id][i] = application.LocalForwardState{Key: r.Key(), Status: application.LocalForwardActive}
 		}
 		return nil
 	})
@@ -114,22 +110,18 @@ func (f *fixture) RemoveLocalForward(_ context.Context, id string, key profile.L
 
 func (f *fixture) RetryLocalForward(_ context.Context, id string, key profile.LocalForwardKey) error {
 	return f.mutate(id, func(*profile.Profile) error {
-		for i := range f.states[id] {
-			if f.states[id][i].Key == key {
-				f.states[id][i] = application.LocalForwardState{Key: key, Status: application.LocalForwardActive}
-			}
+		if i := slices.IndexFunc(f.states[id], func(s application.LocalForwardState) bool { return s.Key == key }); i >= 0 {
+			f.states[id][i] = application.LocalForwardState{Key: key, Status: application.LocalForwardActive}
 		}
 		return nil
 	})
 }
 
 func (f *fixture) mutate(id string, fn func(*profile.Profile) error) error {
-	for i := range f.profiles {
-		if f.profiles[i].ID == id {
-			err := fn(&f.profiles[i])
-			f.poke()
-			return err
-		}
+	if i := f.index(id); i >= 0 {
+		err := fn(&f.profiles[i])
+		f.poke()
+		return err
 	}
 	return errPreview
 }

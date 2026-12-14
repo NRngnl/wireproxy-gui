@@ -17,11 +17,11 @@ func TestStartDispatchesByProfileBackend(t *testing.T) {
 	wireguardProfile := profile.Profile{ID: "wg", Kind: profile.BackendWireGuard, Name: "wg"}
 	tailscaleProfile := profile.NewTailscale("tailnet", 1081)
 
-	err := runner.Start(context.Background(), wireguardProfile)
+	err := runner.Start(t.Context(), wireguardProfile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = runner.Start(context.Background(), tailscaleProfile)
+	err = runner.Start(t.Context(), tailscaleProfile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +38,7 @@ func TestStartRejectsUnknownBackend(t *testing.T) {
 	runner := New(newTestBackend(), newTestBackend())
 	p := profile.Profile{ID: "bad", Kind: "bad", Name: "bad"}
 
-	err := runner.Start(context.Background(), p)
+	err := runner.Start(t.Context(), p)
 	if !errors.Is(err, profile.ErrBackendKindInvalid) {
 		t.Fatalf("expected ErrBackendKindInvalid, got %v", err)
 	}
@@ -50,7 +50,7 @@ func TestStopUsesStartedBackend(t *testing.T) {
 	runner := New(wireguard, tailscale)
 	p := profile.NewTailscale("tailnet", 1081)
 
-	err := runner.Start(context.Background(), p)
+	err := runner.Start(t.Context(), p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,11 +73,11 @@ func TestExitNodesUsesStartedTailscaleBackend(t *testing.T) {
 	runner := New(wireguard, tailscale)
 	p := profile.NewTailscale("tailnet", 1081)
 
-	err := runner.Start(context.Background(), p)
+	err := runner.Start(t.Context(), p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	nodes, err := runner.ExitNodes(context.Background(), p.ID)
+	nodes, err := runner.ExitNodes(t.Context(), p.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,11 +99,11 @@ func TestUpdateExitNodeUsesStartedTailscaleBackend(t *testing.T) {
 	runner := New(wireguard, tailscale)
 	p := profile.NewTailscale("tailnet", 1081)
 
-	err := runner.Start(context.Background(), p)
+	err := runner.Start(t.Context(), p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = runner.UpdateExitNode(context.Background(), p.ID, profile.TailscaleConfig{
+	err = runner.UpdateExitNode(t.Context(), p.ID, profile.TailscaleConfig{
 		ExitNode:               "stable-exit",
 		ExitNodeAllowLANAccess: true,
 	})
@@ -127,7 +127,7 @@ func TestLogoutUsesTailscaleBackendWhenProfileIsStopped(t *testing.T) {
 	tailscale := newTestBackend()
 	runner := New(wireguard, tailscale)
 
-	err := runner.Logout(context.Background(), "tailnet-profile")
+	err := runner.Logout(t.Context(), "tailnet-profile")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +143,7 @@ func TestLogoutUsesTailscaleBackendWhenProfileIsStopped(t *testing.T) {
 func TestExitNodesWithoutRunningTailscaleBackendReturnsUnavailable(t *testing.T) {
 	runner := New(newTestBackend(), newTestBackend())
 
-	_, err := runner.ExitNodes(context.Background(), "missing")
+	_, err := runner.ExitNodes(t.Context(), "missing")
 	if !errors.Is(err, connection.ErrExitNodesUnavailable) {
 		t.Fatalf("expected ErrExitNodesUnavailable, got %v", err)
 	}
@@ -163,7 +163,7 @@ func TestStoppedEventDuringStartDoesNotLeaveStaleBacking(t *testing.T) {
 
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- runner.Start(context.Background(), p)
+		errCh <- runner.Start(t.Context(), p)
 	}()
 
 	select {
@@ -184,7 +184,7 @@ func TestStoppedEventDuringStartDoesNotLeaveStaleBacking(t *testing.T) {
 		t.Fatal("Start did not return")
 	}
 
-	_, err := runner.ExitNodes(context.Background(), p.ID)
+	_, err := runner.ExitNodes(t.Context(), p.ID)
 	if !errors.Is(err, connection.ErrExitNodesUnavailable) {
 		t.Fatalf("expected ErrExitNodesUnavailable after stopped event, got %v", err)
 	}

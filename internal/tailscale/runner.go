@@ -1,6 +1,7 @@
 package tailscale
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -10,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -180,7 +180,7 @@ type process struct {
 	node          tsNode
 	localForwards *localforward.Set
 	peers         *peerView
-	forwardConns  []io.Closer // TCP listeners and UDP PacketConns for active port forwards
+	forwardConns  []io.Closer
 }
 
 func NewRunner() *Runner {
@@ -215,23 +215,32 @@ func (r *Runner) ForwardChanges() *connection.Signal {
 	return r.forwardChanges
 }
 
-func (r *Runner) Running(profileID string) bool {
+func (r *Runner) process(profileID string) *process {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	_, ok := r.procs[profileID]
-	return ok
+	return r.procs[profileID]
 }
 
-func (r *Runner) ExitNodes(ctx context.Context, profileID string) ([]connection.ExitNode, error) {
-	r.mu.Lock()
-	proc, ok := r.procs[profileID]
-	r.mu.Unlock()
-	if !ok {
+func (r *Runner) runningNode(profileID string) (tsNode, error) {
+	proc := r.process(profileID)
+	if proc == nil {
 		return nil, ErrNotRunning
 	}
 	node := proc.getNode()
 	if node == nil {
 		return nil, ErrNotRunning
+	}
+	return node, nil
+}
+
+func (r *Runner) Running(profileID string) bool {
+	return r.process(profileID) != nil
+}
+
+func (r *Runner) ExitNodes(ctx context.Context, profileID string) ([]connection.ExitNode, error) {
+	node, err := r.runningNode(profileID)
+	if err != nil {
+		return nil, err
 	}
 	client, err := node.LocalClient()
 	if err != nil {
@@ -250,16 +259,9 @@ func (r *Runner) UpdateExitNode(ctx context.Context, profileID string, cfg profi
 	if err != nil {
 		return err
 	}
-
-	r.mu.Lock()
-	proc, ok := r.procs[profileID]
-	r.mu.Unlock()
-	if !ok {
-		return ErrNotRunning
-	}
-	node := proc.getNode()
-	if node == nil {
-		return ErrNotRunning
+	node, err := r.runningNode(profileID)
+	if err != nil {
+		return err
 	}
 	return configureExitNode(ctx, node, cfg, nil)
 }
@@ -270,10 +272,7 @@ func (r *Runner) Logout(ctx context.Context, profileID string) error {
 	if err != nil {
 		return err
 	}
-	r.mu.Lock()
-	_, running := r.procs[profileID]
-	r.mu.Unlock()
-	if running {
+	if r.process(profileID) != nil {
 		return ErrAlreadyConnected
 	}
 	err = ctx.Err()
@@ -525,6 +524,14 @@ func (r *Runner) startAuthStateMonitor(ctx context.Context, node tsNode, authLog
 	}
 }
 
+func loginURLNotice(authURL string) tailscaleAuthNotice {
+	return tailscaleAuthNotice{
+		message: tailscaleLoginURLPrefix + authURL,
+		key:     tailscaleLoginURLKeyPrefix + authURL,
+		kind:    tailscaleAuthNoticeLoginURL,
+	}
+}
+
 func tailscaleAuthStateNotice(status *ipnstate.Status) tailscaleAuthNotice {
 	if status == nil {
 		return tailscaleAuthNotice{}
@@ -533,11 +540,7 @@ func tailscaleAuthStateNotice(status *ipnstate.Status) tailscaleAuthNotice {
 	switch state {
 	case ipn.NeedsLogin.String(), ipn.NoState.String():
 		if authURL := strings.TrimSpace(status.AuthURL); authURL != "" {
-			return tailscaleAuthNotice{
-				message: tailscaleLoginURLPrefix + authURL,
-				key:     tailscaleLoginURLKeyPrefix + authURL,
-				kind:    tailscaleAuthNoticeLoginURL,
-			}
+			return loginURLNotice(authURL)
 		}
 		return tailscaleAuthNotice{
 			message: tailscaleLoginWaitingMessage,
@@ -569,13 +572,8 @@ func tailscaleAuthStateMessage(status *ipnstate.Status) (message, key string) {
 func tailscaleUserLogNotice(text string) tailscaleAuthNotice {
 	text = strings.TrimSpace(text)
 	if authURL, ok := strings.CutPrefix(text, tsnetAuthURLLogPrefix); ok {
-		authURL = strings.TrimSpace(authURL)
-		if authURL != "" {
-			return tailscaleAuthNotice{
-				message: tailscaleLoginURLPrefix + authURL,
-				key:     tailscaleLoginURLKeyPrefix + authURL,
-				kind:    tailscaleAuthNoticeLoginURL,
-			}
+		if authURL = strings.TrimSpace(authURL); authURL != "" {
+			return loginURLNotice(authURL)
 		}
 	}
 	if strings.HasPrefix(text, tsnetAuthLoopLogPrefix) {
@@ -803,11 +801,8 @@ func exitNodesFromStatus(status *ipnstate.Status) []connection.ExitNode {
 			TailscaleIPs: exitNodeIPStrings(peer),
 		})
 	}
-	sort.Slice(nodes, func(i, j int) bool {
-		if nodes[i].Name == nodes[j].Name {
-			return nodes[i].ID < nodes[j].ID
-		}
-		return nodes[i].Name < nodes[j].Name
+	slices.SortFunc(nodes, func(a, b connection.ExitNode) int {
+		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.ID, b.ID))
 	})
 	return nodes
 }
@@ -879,10 +874,8 @@ func profileStateDir(stateDir, profileID string) (string, error) {
 }
 
 func (r *Runner) Stop(profileID string) bool {
-	r.mu.Lock()
-	proc, ok := r.procs[profileID]
-	r.mu.Unlock()
-	if !ok {
+	proc := r.process(profileID)
+	if proc == nil {
 		return false
 	}
 	proc.close()
@@ -890,18 +883,11 @@ func (r *Runner) Stop(profileID string) bool {
 }
 
 func (r *Runner) StopAll() {
-	procs := r.processes()
-	for _, proc := range procs {
-		proc.close()
-	}
+	r.stopAll()
 }
 
 func (r *Runner) StopAllAndWait(ctx context.Context) error {
-	procs := r.processes()
-	for _, proc := range procs {
-		proc.close()
-	}
-	for _, proc := range procs {
+	for _, proc := range r.stopAll() {
 		select {
 		case <-proc.done:
 		case <-ctx.Done():
@@ -909,6 +895,14 @@ func (r *Runner) StopAllAndWait(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func (r *Runner) stopAll() []*process {
+	procs := r.processes()
+	for _, proc := range procs {
+		proc.close()
+	}
+	return procs
 }
 
 func (r *Runner) processes() []*process {
@@ -972,31 +966,18 @@ func (r *Runner) runSocks5(ctx context.Context, p profile.Profile, node tsNode, 
 			defer assocWG.Done()
 			return assocHandle(reqCtx, writer, request)
 		}),
-		socks5.WithAssociateMiddleware(func(_ context.Context, writer io.Writer, _ *socks5.Request) error {
-			if c, ok := writer.(interface{ ClearIdleTimeout() error }); ok {
-				return c.ClearIdleTimeout()
-			}
-			return nil
-		}),
+		socks5.WithAssociateMiddleware(socksconn.ClearIdleTimeoutMiddleware),
 		socks5.WithRule(socks5.NewPermitConnAndAss()),
-		socks5.WithBufferPool(sharedSocksBuffers),
+		socks5.WithBufferPool(socksconn.BufferPool()),
 	)
 	return server.Serve(wrappedLn)
 }
 
-// startPortForwards binds a listener (TCP) or packet conn (UDP) for every
-// configured PortForward rule and launches its relay loop in its own
-// goroutine. It does not block waiting for the relay loops. Any bind
-// failure aborts immediately and returns the error so Start() can fail the
-// whole profile start.
 func (r *Runner) startPortForwards(ctx context.Context, p profile.Profile, node tsNode, proc *process, status *ipnstate.Status) error {
 	for _, rule := range p.TailscaleConfig.PortForwards {
 		switch rule.Protocol {
 		case profile.PortForwardUDP:
-			// tsnet.Server.ListenPacket requires addr to be of the form
-			// "ip:port" with a valid IP (unlike tsnet.Server.Listen, which
-			// documents that a bare ":port" matches the node's own local IP).
-			// Build the UDP listen address from the node's own tailnet IP.
+			// NOTE: tsnet.Server.ListenPacket requires "ip:port" with a valid IP, unlike Listen.
 			selfIP, err := selfTailscaleIP(status)
 			if err != nil {
 				return fmt.Errorf("determine local Tailscale IP for UDP port forward: %w", err)
@@ -1025,10 +1006,6 @@ func (r *Runner) startPortForwards(ctx context.Context, p profile.Profile, node 
 	return nil
 }
 
-// selfTailscaleIP returns the node's own first IPv4 Tailscale address from
-// status, falling back to the first address of any family if no IPv4
-// address is present. It errors if status has no TailscaleIPs at all, which
-// would otherwise force ListenPacket into an invalid bare-port address.
 func selfTailscaleIP(status *ipnstate.Status) (netip.Addr, error) {
 	if status == nil || len(status.TailscaleIPs) == 0 {
 		return netip.Addr{}, errNoTailscaleIP
@@ -1048,7 +1025,7 @@ func (r *Runner) relayTCPForward(ctx context.Context, _ tsNode, listener net.Lis
 	defer stop()
 
 	timeouts := r.timeouts.WithDefaults()
-	dialer := &net.Dialer{KeepAlive: tailnetKeepAlive}
+	dialer := &net.Dialer{}
 	slots := make(chan struct{}, maxTCPForwardConns)
 	var relays sync.WaitGroup
 	defer relays.Wait()
@@ -1074,7 +1051,6 @@ func (r *Runner) relayTCPForward(ctx context.Context, _ tsNode, listener net.Lis
 }
 
 func relayTCPConn(ctx context.Context, dialer *net.Dialer, conn net.Conn, targetAddr string, timeouts socksconn.Timeouts) {
-	tuneTailnetTCP(conn)
 	dialCtx, cancel := socksconn.DialContext(ctx, ctx, timeouts.Dial)
 	target, err := dialer.DialContext(dialCtx, "tcp", targetAddr)
 	cancel()
@@ -1095,23 +1071,9 @@ func (r *Runner) relayUDPForward(ctx context.Context, _ tsNode, packetConn net.P
 	}
 }
 
-// emitForwardError emits an EventError for a port-forward loop failure,
-// tagged with the owning profile's ID and name so consumers such as
-// Service.handleRuntimeEvent (which discards events for unknown profile
-// IDs) can route and display it.
 func (r *Runner) emitForwardError(rule profile.PortForward, err error, profileID, profileName string) {
 	message := fmt.Sprintf("port forward %s/%d: %v", rule.Protocol, rule.ListenPort, err)
-	event := Event{
-		Type:        EventError,
-		ProfileID:   profileID,
-		ProfileName: profileName,
-		Message:     message,
-		At:          time.Now(),
-	}
-	select {
-	case r.events <- event:
-	default:
-	}
+	r.emit(EventError, profile.Profile{ID: profileID, Name: profileName}, message)
 }
 
 type socksReplyConn struct {
@@ -1119,7 +1081,6 @@ type socksReplyConn struct {
 }
 
 func wrapSocksTCP(conn net.Conn, timeouts socksconn.Timeouts) net.Conn {
-	tuneTailnetTCP(conn)
 	return socksconn.WrapTCP(socksReplyConn{Conn: conn}, timeouts.TCPIdle, timeouts.Drain)
 }
 

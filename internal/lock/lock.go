@@ -1,9 +1,15 @@
 package lock
 
+import "os"
+
 // Lock represents an advisory, non-blocking exclusive lock held on a file
 // on disk. It is acquired with TryLock and released with Release.
 type Lock struct {
 	file *lockFile
+}
+
+type lockFile struct {
+	f *os.File
 }
 
 // TryLock attempts to open (creating if necessary) the file at path and
@@ -57,4 +63,32 @@ func (l *Lock) Release() error {
 		return nil
 	}
 	return l.file.unlockAndClose()
+}
+
+func tryLockFile(path string) (*lockFile, bool, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, false, err
+	}
+	held, err := lockOSFile(f)
+	if held || err != nil {
+		closeErr := f.Close()
+		if held {
+			return nil, true, nil
+		}
+		if closeErr != nil {
+			return nil, false, closeErr
+		}
+		return nil, false, err
+	}
+	return &lockFile{f: f}, false, nil
+}
+
+func (lf *lockFile) unlockAndClose() error {
+	unlockErr := unlockOSFile(lf.f)
+	closeErr := lf.f.Close()
+	if unlockErr != nil {
+		return unlockErr
+	}
+	return closeErr
 }

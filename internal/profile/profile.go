@@ -86,31 +86,24 @@ type Profile struct {
 }
 
 func New(name, wireGuardConfig string, socksPort int) Profile {
+	return newProfile(BackendWireGuard, name, wireGuardConfig, socksPort)
+}
+
+func NewTailscale(name string, socksPort int) Profile {
+	return newProfile(BackendTailscale, name, "", socksPort)
+}
+
+func newProfile(kind BackendKind, name, wireGuardConfig string, socksPort int) Profile {
 	now := time.Now().UTC()
 	p := Profile{
 		ID:              NewID(),
-		Kind:            BackendWireGuard,
+		Kind:            kind,
 		Name:            strings.TrimSpace(name),
 		WireGuardConfig: strings.TrimSpace(wireGuardConfig),
 		SocksHost:       DefaultSocksHost,
 		SocksPort:       socksPort,
 		CreatedAt:       now,
 		UpdatedAt:       now,
-	}
-	p.Normalize()
-	return p
-}
-
-func NewTailscale(name string, socksPort int) Profile {
-	now := time.Now().UTC()
-	p := Profile{
-		ID:        NewID(),
-		Kind:      BackendTailscale,
-		Name:      strings.TrimSpace(name),
-		SocksHost: DefaultSocksHost,
-		SocksPort: socksPort,
-		CreatedAt: now,
-		UpdatedAt: now,
 	}
 	p.Normalize()
 	return p
@@ -178,11 +171,16 @@ func (c *TailscaleConfig) Normalize() {
 	c.ExitNode = strings.TrimSpace(c.ExitNode)
 	for i := range c.PortForwards {
 		c.PortForwards[i].TargetAddr = strings.TrimSpace(c.PortForwards[i].TargetAddr)
-		c.PortForwards[i].Protocol = PortForwardProtocol(strings.ToLower(strings.TrimSpace(string(c.PortForwards[i].Protocol))))
-		if c.PortForwards[i].Protocol == "" {
-			c.PortForwards[i].Protocol = PortForwardTCP
-		}
+		c.PortForwards[i].Protocol = normalizePortForwardProtocol(c.PortForwards[i].Protocol)
 	}
+}
+
+func normalizePortForwardProtocol(protocol PortForwardProtocol) PortForwardProtocol {
+	normalized := PortForwardProtocol(strings.ToLower(strings.TrimSpace(string(protocol))))
+	if normalized == "" {
+		return PortForwardTCP
+	}
+	return normalized
 }
 
 func (p *Profile) Touch() {
@@ -218,7 +216,7 @@ func (p Profile) Validate() error {
 	default:
 		errs = append(errs, ErrBackendKindInvalid)
 	}
-	err := validateLocalForwards(p)
+	err := p.ValidateLocalForwards()
 	if err != nil {
 		errs = append(errs, err)
 	}
@@ -259,20 +257,9 @@ func (c TailscaleConfig) Validate() error {
 
 // IsZero reports whether c is the zero-value TailscaleConfig.
 func (c TailscaleConfig) IsZero() bool {
-	return c.Hostname == "" &&
-		c.AuthKey == "" &&
-		!c.Authenticated &&
-		c.ControlURL == "" &&
-		c.ExitNode == "" &&
-		!c.AutoExitNode &&
-		!c.ExitNodeAllowLANAccess &&
-		!c.Ephemeral &&
-		len(c.PortForwards) == 0
+	return tailscaleConfigEqual(c, TailscaleConfig{})
 }
 
-// tailscaleConfigEqual compares every TailscaleConfig field explicitly,
-// since the presence of the PortForwards slice makes the struct
-// non-comparable with ==/!=.
 func tailscaleConfigEqual(before, after TailscaleConfig) bool {
 	return before.Hostname == after.Hostname &&
 		before.AuthKey == after.AuthKey &&
@@ -313,12 +300,11 @@ func WireGuardAddress(text string) string {
 	current := ""
 	for line := range strings.SplitSeq(text, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+		if isINICommentOrBlank(trimmed) {
 			continue
 		}
-		if strings.HasPrefix(trimmed, "[") && strings.Contains(trimmed, "]") {
-			end := strings.Index(trimmed, "]")
-			current = strings.ToLower(strings.TrimSpace(trimmed[1:end]))
+		if section, ok := parseINISection(trimmed); ok {
+			current = section
 			continue
 		}
 		if current != "interface" {
@@ -354,31 +340,17 @@ func ValidateWireGuardConfig(text string) error {
 	if interfaceKeys == nil {
 		missing = append(missing, "[Interface]")
 	} else {
-		for _, field := range []struct {
-			key  string
-			name string
-		}{
-			{key: "address", name: "Address"},
-			{key: "privatekey", name: "PrivateKey"},
-		} {
-			if !interfaceKeys[field.key] {
-				missing = append(missing, "[Interface] "+field.name)
-			}
+		if !interfaceKeys["address"] {
+			missing = append(missing, "[Interface] Address")
+		}
+		if !interfaceKeys["privatekey"] {
+			missing = append(missing, "[Interface] PrivateKey")
 		}
 	}
 	if peerKeys == nil {
 		missing = append(missing, "[Peer]")
-	} else {
-		for _, field := range []struct {
-			key  string
-			name string
-		}{
-			{key: "publickey", name: "PublicKey"},
-		} {
-			if !peerKeys[field.key] {
-				missing = append(missing, "[Peer] "+field.name)
-			}
-		}
+	} else if !peerKeys["publickey"] {
+		missing = append(missing, "[Peer] PublicKey")
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf("%w: %s", ErrWireGuardConfigMissing, strings.Join(missing, ", "))
@@ -457,8 +429,24 @@ func FieldsChanged(before, after Profile) bool {
 		!tailscaleConfigEqual(before.TailscaleConfig, after.TailscaleConfig) ||
 		before.SocksHost != after.SocksHost ||
 		before.SocksPort != after.SocksPort ||
-		!localForwardsEqual(before.LocalForwards, after.LocalForwards) ||
+		!slices.Equal(before.LocalForwards, after.LocalForwards) ||
 		before.AutoStart != after.AutoStart
+}
+
+func isINICommentOrBlank(trimmed string) bool {
+	return trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";")
+}
+
+func parseINISection(trimmed string) (string, bool) {
+	rest, ok := strings.CutPrefix(trimmed, "[")
+	if !ok {
+		return "", false
+	}
+	name, _, ok := strings.Cut(rest, "]")
+	if !ok {
+		return "", false
+	}
+	return strings.ToLower(strings.TrimSpace(name)), true
 }
 
 func parseSections(text string) map[string]map[string]bool {
@@ -466,12 +454,11 @@ func parseSections(text string) map[string]map[string]bool {
 	current := ""
 	for line := range strings.SplitSeq(text, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+		if isINICommentOrBlank(trimmed) {
 			continue
 		}
-		if strings.HasPrefix(trimmed, "[") && strings.Contains(trimmed, "]") {
-			end := strings.Index(trimmed, "]")
-			current = strings.ToLower(strings.TrimSpace(trimmed[1:end]))
+		if section, ok := parseINISection(trimmed); ok {
+			current = section
 			if current != "" && sections[current] == nil {
 				sections[current] = map[string]bool{}
 			}

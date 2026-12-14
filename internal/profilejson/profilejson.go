@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -28,10 +29,6 @@ type storedPortForward struct {
 	TargetAddr string `json:"target_addr"`
 }
 
-// storedTailscaleConfig's PortForwards field was added after the initial
-// schema version 1 shipped. Old JSON files with no "port_forwards" key
-// still load correctly: json.Unmarshal simply leaves the slice field nil
-// when the key is missing, so no explicit migration code is needed.
 type storedTailscaleConfig struct {
 	Hostname               string              `json:"hostname,omitempty"`
 	AuthKey                string              `json:"auth_key,omitempty"`
@@ -113,7 +110,7 @@ func (r *Repository) Save(profiles []profile.Profile) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	normalized := append([]profile.Profile(nil), profiles...)
+	normalized := slices.Clone(profiles)
 	for index := range normalized {
 		normalized[index].Normalize()
 	}
@@ -203,7 +200,7 @@ func (Codec) DecodeImport(fileName string, data []byte) ([]profile.Profile, erro
 }
 
 func (Codec) EncodeExport(profiles []profile.Profile) ([]byte, error) {
-	exported := append([]profile.Profile(nil), profiles...)
+	exported := slices.Clone(profiles)
 	for index := range exported {
 		exported[index].Normalize()
 		if exported[index].IsTailscale() {
@@ -223,9 +220,9 @@ func EncodeBundle(profiles []profile.Profile) ([]byte, error) {
 }
 
 func fromDomainProfiles(profiles []profile.Profile) []storedProfile {
-	stored := make([]storedProfile, 0, len(profiles))
-	for _, item := range profiles {
-		stored = append(stored, fromDomainProfile(item))
+	stored := make([]storedProfile, len(profiles))
+	for i, item := range profiles {
+		stored[i] = fromDomainProfile(item)
 	}
 	return stored
 }
@@ -238,7 +235,7 @@ func fromDomainProfile(item profile.Profile) storedProfile {
 		WireGuardConfig: item.WireGuardConfig,
 		SocksHost:       item.SocksHost,
 		SocksPort:       item.SocksPort,
-		LocalForwards:   fromDomainLocalForwards(item.LocalForwards),
+		LocalForwards:   mapNonEmpty(item.LocalForwards, fromDomainLocalForward),
 		AutoStart:       item.AutoStart,
 		CreatedAt:       item.CreatedAt,
 		UpdatedAt:       item.UpdatedAt,
@@ -253,31 +250,24 @@ func fromDomainProfile(item profile.Profile) storedProfile {
 			AutoExitNode:           item.TailscaleConfig.AutoExitNode,
 			ExitNodeAllowLANAccess: item.TailscaleConfig.ExitNodeAllowLANAccess,
 			Ephemeral:              item.TailscaleConfig.Ephemeral,
-			PortForwards:           fromDomainPortForwards(item.TailscaleConfig.PortForwards),
+			PortForwards:           mapNonEmpty(item.TailscaleConfig.PortForwards, fromDomainPortForward),
 		}
 	}
 	return stored
 }
 
-func fromDomainPortForwards(rules []profile.PortForward) []storedPortForward {
-	if len(rules) == 0 {
-		return nil
+func fromDomainPortForward(rule profile.PortForward) storedPortForward {
+	return storedPortForward{
+		ListenPort: rule.ListenPort,
+		Protocol:   string(rule.Protocol),
+		TargetAddr: rule.TargetAddr,
 	}
-	stored := make([]storedPortForward, 0, len(rules))
-	for _, rule := range rules {
-		stored = append(stored, storedPortForward{
-			ListenPort: rule.ListenPort,
-			Protocol:   string(rule.Protocol),
-			TargetAddr: rule.TargetAddr,
-		})
-	}
-	return stored
 }
 
 func toDomainProfiles(stored []storedProfile) []profile.Profile {
-	profiles := make([]profile.Profile, 0, len(stored))
-	for _, item := range stored {
-		profiles = append(profiles, item.toDomain())
+	profiles := make([]profile.Profile, len(stored))
+	for i, item := range stored {
+		profiles[i] = item.toDomain()
 	}
 	return profiles
 }
@@ -290,7 +280,7 @@ func (item storedProfile) toDomain() profile.Profile {
 		WireGuardConfig: item.WireGuardConfig,
 		SocksHost:       item.SocksHost,
 		SocksPort:       item.SocksPort,
-		LocalForwards:   toDomainLocalForwards(item.LocalForwards),
+		LocalForwards:   mapNonEmpty(item.LocalForwards, toDomainLocalForward),
 		AutoStart:       item.AutoStart,
 		CreatedAt:       item.CreatedAt,
 		UpdatedAt:       item.UpdatedAt,
@@ -305,65 +295,56 @@ func (item storedProfile) toDomain() profile.Profile {
 			AutoExitNode:           item.TailscaleConfig.AutoExitNode,
 			ExitNodeAllowLANAccess: item.TailscaleConfig.ExitNodeAllowLANAccess,
 			Ephemeral:              item.TailscaleConfig.Ephemeral,
-			PortForwards:           toDomainPortForwards(item.TailscaleConfig.PortForwards),
+			PortForwards:           mapNonEmpty(item.TailscaleConfig.PortForwards, toDomainPortForward),
 		}
 	}
 	return domain
 }
 
-func toDomainPortForwards(rules []storedPortForward) []profile.PortForward {
-	if len(rules) == 0 {
-		return nil
+func toDomainPortForward(rule storedPortForward) profile.PortForward {
+	return profile.PortForward{
+		ListenPort: rule.ListenPort,
+		Protocol:   profile.PortForwardProtocol(rule.Protocol),
+		TargetAddr: rule.TargetAddr,
 	}
-	domain := make([]profile.PortForward, 0, len(rules))
-	for _, rule := range rules {
-		domain = append(domain, profile.PortForward{
-			ListenPort: rule.ListenPort,
-			Protocol:   profile.PortForwardProtocol(rule.Protocol),
-			TargetAddr: rule.TargetAddr,
-		})
-	}
-	return domain
 }
 
-func fromDomainLocalForwards(rules []profile.LocalForward) []storedLocalForward {
-	if len(rules) == 0 {
-		return nil
+func fromDomainLocalForward(rule profile.LocalForward) storedLocalForward {
+	return storedLocalForward{
+		Protocol:   string(rule.Protocol),
+		ListenAddr: rule.ListenAddr,
+		TargetAddr: rule.TargetAddr,
 	}
-	stored := make([]storedLocalForward, 0, len(rules))
-	for _, rule := range rules {
-		stored = append(stored, storedLocalForward{
-			Protocol:   string(rule.Protocol),
-			ListenAddr: rule.ListenAddr,
-			TargetAddr: rule.TargetAddr,
-		})
-	}
-	return stored
 }
 
-func toDomainLocalForwards(rules []storedLocalForward) []profile.LocalForward {
-	if len(rules) == 0 {
+func toDomainLocalForward(rule storedLocalForward) profile.LocalForward {
+	return profile.LocalForward{
+		Protocol:   profile.PortForwardProtocol(rule.Protocol),
+		ListenAddr: rule.ListenAddr,
+		TargetAddr: rule.TargetAddr,
+	}
+}
+
+func mapNonEmpty[In, Out any](in []In, fn func(In) Out) []Out {
+	if len(in) == 0 {
 		return nil
 	}
-	domain := make([]profile.LocalForward, 0, len(rules))
-	for _, rule := range rules {
-		domain = append(domain, profile.LocalForward{
-			Protocol:   profile.PortForwardProtocol(rule.Protocol),
-			ListenAddr: rule.ListenAddr,
-			TargetAddr: rule.TargetAddr,
-		})
+	out := make([]Out, len(in))
+	for i, item := range in {
+		out[i] = fn(item)
 	}
-	return domain
+	return out
 }
 
 func looksLikeJSON(trimmed string) bool {
 	if strings.HasPrefix(trimmed, "{") {
 		return true
 	}
-	if !strings.HasPrefix(trimmed, "[") {
+	rest, ok := strings.CutPrefix(trimmed, "[")
+	if !ok {
 		return false
 	}
-	rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "["))
+	rest = strings.TrimSpace(rest)
 	if rest == "" {
 		return true
 	}

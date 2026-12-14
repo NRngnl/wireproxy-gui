@@ -5,13 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"charm.land/bubbles/v2/key"
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/huh/v2"
-
 	"charm.land/lipgloss/v2"
 
 	"github.com/NRngnl/wireproxy-gui/internal/application"
@@ -20,10 +20,6 @@ import (
 	"github.com/NRngnl/wireproxy-gui/internal/tui/screens"
 )
 
-// mode identifies which UI surface currently owns keyboard input. Exactly
-// one mode is active at a time; when a mode other than modeList is active,
-// navigation/action keys are routed to that mode's own handler instead of
-// the profile list.
 type mode int
 
 const (
@@ -37,8 +33,6 @@ const (
 	modeForwards
 )
 
-// importExportKind distinguishes the two uses of the shared path-prompt
-// modal (modeImportExport).
 type importExportKind int
 
 const (
@@ -46,8 +40,6 @@ const (
 	importExportExport
 )
 
-// model is the root Bubble Tea model for the terminal UI. It holds the
-// application core, the currently selected profile, and layout state.
 type model struct {
 	core    Application
 	loadErr error
@@ -56,26 +48,13 @@ type model struct {
 
 	list list
 
-	// logView renders the currently selected profile's log tail.
 	logView   viewport.Model
 	altScreen bool
+	logTails  map[string]bool
 
-	// logTails tracks, per profile ID, whether the log viewport should
-	// auto-follow new log lines (true) or stay put because the user has
-	// manually scrolled up (false). This mirrors internal/ui/app.go's
-	// logTails/logOffsets follow/pause-on-scroll behavior.
-	logTails map[string]bool
-
-	// lastActionErr holds the error from the most recent connect/disconnect
-	// action, rendered as a transient banner until superseded.
 	lastActionErr error
+	toast         string
 
-	// toast holds a transient informational message (e.g. "profile is
-	// starting, please wait") rendered alongside lastActionErr.
-	toast string
-
-	// mode records which UI surface currently owns keyboard input. Only
-	// one of the fields below is meaningful at a time, matching mode.
 	mode mode
 
 	form              *screens.EditForm
@@ -87,22 +66,10 @@ type model struct {
 	pathPrompt        *screens.PathPrompt
 	importExport      importExportKind
 
-	// svc is the per-user login-service installer (internal/svcinstall).
-	// It is a leaf dependency the tui package imports directly (see
-	// internal/architecture's allow-list), independent of the Application
-	// port; a nil svc (e.g. in tests that don't set one) is treated the
-	// same as an unsupported platform.
 	svc          svcinstall.Installer
 	serviceModel *screens.ServicePanel
-	// serviceGen is bumped every time the service panel is opened, and
-	// stamped onto the async Status/Install/Uninstall commands dispatched
-	// for that panel-open. An arriving StatusResultMsg/ActionResultMsg
-	// whose Gen doesn't match the current serviceGen is discarded rather
-	// than applied, so closing and reopening the panel before a prior
-	// async result arrives can never misapply a stale result to the new
-	// panel instance.
-	serviceGen int
-	forwardGen int
+	serviceGen   int
+	forwardGen   int
 
 	width  int
 	height int
@@ -110,63 +77,16 @@ type model struct {
 	quitting bool
 }
 
-// confirmKind distinguishes what an active modeConfirm confirmation applies
-// to, since Confirm itself is a generic yes/no prompt with no notion of the
-// action it guards.
 type confirmKind int
 
 const (
 	confirmDelete confirmKind = iota
 )
 
-// list is a minimal wrapper around the profile sidebar state so model.go
-// stays free of bubbles/list implementation details beyond selection.
-// internal/tui/screens holds the richer bubbles/list-based sidebar for
-// future integration by the composition root; model.go keeps its own
-// lightweight projection here because internal/tui may not import
-// internal/tui/screens (see internal/architecture).
 type list struct {
-	items      []profileItem
+	items      []screens.ProfileItem
 	selected   int
 	selectedID string
-}
-
-// profileItem is model.go's own minimal profile projection, kept separate
-// from screens.ProfileItem for the architecture reason noted above.
-type profileItem struct {
-	profile profile.Profile
-	status  application.Status
-}
-
-func (i profileItem) id() string { return i.profile.ID }
-
-// statusGlyph returns the status glyph and rendering style for a profile's
-// application.Status, matching the color vocabulary used by the tray icons
-// in internal/ui/app.go: green connected/running, gray
-// disconnected/stopped, amber connecting/starting/disconnecting/stopping,
-// red error.
-func statusGlyph(status application.Status) (string, lipgloss.Style) {
-	switch status {
-	case application.StatusRunning:
-		return "\u25cf", statusConnectedStyle
-	case application.StatusStopped:
-		return "\u25cb", statusDisconnectedStyle
-	case application.StatusStarting, application.StatusStopping:
-		return "\u25d0", statusConnectingStyle
-	case application.StatusError:
-		return "!", statusErrorStyle
-	default:
-		return "\u25cb", statusDisconnectedStyle
-	}
-}
-
-func (i profileItem) title() string {
-	glyph, style := statusGlyph(i.status)
-	return style.Render(glyph) + " " + i.profile.Name
-}
-
-func (i profileItem) description() string {
-	return i.profile.BindAddress()
 }
 
 func newModel(core Application, loadErr error) *model {
@@ -182,22 +102,17 @@ func newModel(core Application, loadErr error) *model {
 	return m
 }
 
-// formatLogEntries renders LogEntry values as the timestamped lines shown in
-// the log viewport, matching internal/ui/app.go's profileLogText format.
 func formatLogEntries(entries []application.LogEntry) string {
 	lines := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		if strings.TrimSpace(entry.Message) == "" {
 			continue
 		}
-		lines = append(lines, fmt.Sprintf("%s  %s", entry.At.Format("15:04:05"), entry.Message))
+		lines = append(lines, entry.At.Format("15:04:05")+"  "+entry.Message)
 	}
 	return strings.Join(lines, "\n")
 }
 
-// selectedLogTail reports whether the log viewport should auto-follow new
-// lines for the currently selected profile, defaulting to true (matches
-// internal/ui/app.go's selectedLogTail).
 func (m *model) selectedLogTail() bool {
 	if m.list.selectedID == "" {
 		return true
@@ -216,11 +131,6 @@ func (m *model) setSelectedLogTail(tail bool) {
 	m.logTails[m.list.selectedID] = tail
 }
 
-// refreshLogView repopulates the log viewport content from the currently
-// selected profile's logs. When forceTail is true (e.g. on selection
-// change) the viewport always jumps to the bottom and resumes following;
-// otherwise it preserves the follow/pause state recorded for the selected
-// profile, mirroring internal/ui/app.go's setLogText behavior.
 func (m *model) refreshLogView(forceTail bool) {
 	if m.list.selectedID == "" {
 		m.logView.SetContent("")
@@ -238,11 +148,6 @@ func (m *model) refreshLogView(forceTail bool) {
 	}
 }
 
-// handleLogChange updates the log viewport in response to an incoming
-// changeMsg for the currently selected profile: it appends the latest log
-// lines and auto-scrolls to bottom only if the viewport was already at the
-// bottom (i.e. the user has not manually scrolled up), mirroring
-// internal/ui/app.go's follow/pause-on-scroll behavior.
 func (m *model) handleLogChange() {
 	wasAtBottom := m.logView.AtBottom()
 	entries := m.core.Logs(m.list.selectedID)
@@ -255,13 +160,30 @@ func (m *model) handleLogChange() {
 	}
 }
 
-// refreshList rebuilds the in-memory profile list from the application
-// core, preserving the selected profile ID when possible.
+func (m *model) selectProfileByID(id string) {
+	m.list.selectedID = id
+	if i := slices.IndexFunc(m.list.items, func(item screens.ProfileItem) bool { return item.ID() == id }); i >= 0 {
+		m.list.selected = i
+	}
+}
+
+func (m *model) selectedProfile() (profile.Profile, bool) {
+	if m.list.selectedID == "" {
+		return profile.Profile{}, false
+	}
+	item, ok := m.core.Profile(m.list.selectedID)
+	if !ok {
+		m.toast = "profile no longer exists"
+		return profile.Profile{}, false
+	}
+	return item, true
+}
+
 func (m *model) refreshList() {
 	profiles := m.core.Profiles()
-	items := make([]profileItem, 0, len(profiles))
+	items := make([]screens.ProfileItem, 0, len(profiles))
 	for _, p := range profiles {
-		items = append(items, profileItem{profile: p, status: m.core.Status(p.ID)})
+		items = append(items, screens.ProfileItem{Profile: p, Status: m.core.Status(p.ID)})
 	}
 	m.list.items = items
 
@@ -271,20 +193,13 @@ func (m *model) refreshList() {
 		return
 	}
 
-	for i, item := range items {
-		if item.id() == m.list.selectedID {
-			m.list.selected = i
-			return
-		}
+	if i := slices.IndexFunc(items, func(item screens.ProfileItem) bool { return item.ID() == m.list.selectedID }); i >= 0 {
+		m.list.selected = i
+		return
 	}
 
-	if m.list.selected >= len(items) {
-		m.list.selected = len(items) - 1
-	}
-	if m.list.selected < 0 {
-		m.list.selected = 0
-	}
-	m.list.selectedID = items[m.list.selected].id()
+	m.list.selected = min(max(m.list.selected, 0), len(items)-1)
+	m.list.selectedID = items[m.list.selected].ID()
 }
 
 // Init implements tea.Model.
@@ -403,17 +318,10 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.mode == modeService && m.serviceModel != nil && msg.Gen == m.serviceGen {
 			m.serviceModel.Busy = false
 			if msg.Err != nil {
-				if errors.Is(msg.Err, svcinstall.ErrLockHeld) {
-					m.serviceModel.Err = msg.Err
-					m.serviceModel.LockErr = true
-					return m, nil
-				}
 				m.serviceModel.Err = msg.Err
-				m.serviceModel.LockErr = false
+				m.serviceModel.LockErr = errors.Is(msg.Err, svcinstall.ErrLockHeld)
 				return m, nil
 			}
-			// Success: close the panel and surface a toast, matching the
-			// existing delete/exit-node/import-export success pattern.
 			if msg.Installed {
 				m.toast = "Start on login enabled"
 			} else {
@@ -430,9 +338,6 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// updateActiveMode routes a key message to whichever modal/form surface is
-// currently active (m.mode != modeList), instead of the profile list's own
-// navigation/action keys.
 func (m *model) updateActiveMode(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch m.mode {
 	case modeForm:
@@ -453,8 +358,6 @@ func (m *model) updateActiveMode(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// closeModal resets the mode back to modeList and clears all modal state,
-// returning to the plain profile list view.
 func (m *model) closeModal() {
 	m.mode = modeList
 	m.form = nil
@@ -466,11 +369,6 @@ func (m *model) closeModal() {
 	m.forwards = nil
 }
 
-// openServicePanel opens the per-user login-service status/install panel
-// (internal/svcinstall), following the same mode-based state-machine
-// pattern as the other modal surfaces. Fetching Status is dispatched as a
-// tea.Cmd so the subprocess call it makes never blocks the Bubble Tea
-// event loop.
 func (m *model) openServicePanel() (tea.Model, tea.Cmd) {
 	m.clearTransientMessages()
 	supported := m.svc != nil && m.svc.Supported()
@@ -483,9 +381,6 @@ func (m *model) openServicePanel() (tea.Model, tea.Cmd) {
 	return m, screens.LoadStatusCmd(context.Background(), m.svc, m.serviceGen)
 }
 
-// updateService forwards a key message to the active service panel,
-// dispatching Install/Uninstall as tea.Cmds when the user confirms an
-// action, per ServicePanel.HandleKey's contract.
 func (m *model) updateService(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	install, uninstall, forceInstall, closePanel := m.serviceModel.HandleKey(msg)
 
@@ -506,8 +401,6 @@ func (m *model) updateService(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// openAddForm opens the add-profile form for a brand-new profile.Profile
-// obtained via core.Add.
 func (m *model) openAddForm() (tea.Model, tea.Cmd) {
 	m.clearTransientMessages()
 	newProfile, err := m.core.Add("New profile")
@@ -516,27 +409,16 @@ func (m *model) openAddForm() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.refreshList()
-	m.list.selectedID = newProfile.ID
-	for i, item := range m.list.items {
-		if item.id() == newProfile.ID {
-			m.list.selected = i
-			break
-		}
-	}
+	m.selectProfileByID(newProfile.ID)
 	m.form = screens.NewEditForm(newProfile, true)
 	m.mode = modeForm
 	return m, m.form.Form().Init()
 }
 
-// openEditForm opens the edit form for the currently selected profile.
 func (m *model) openEditForm() (tea.Model, tea.Cmd) {
 	m.clearTransientMessages()
-	if m.list.selectedID == "" {
-		return m, nil
-	}
-	existing, ok := m.core.Profile(m.list.selectedID)
+	existing, ok := m.selectedProfile()
 	if !ok {
-		m.toast = "profile no longer exists"
 		return m, nil
 	}
 	m.form = screens.NewEditForm(existing, false)
@@ -544,9 +426,6 @@ func (m *model) openEditForm() (tea.Model, tea.Cmd) {
 	return m, m.form.Form().Init()
 }
 
-// updateForm forwards a key message to the active add/edit form and
-// handles submission/cancellation once the underlying huh.Form settles
-// into a terminal state.
 func (m *model) updateForm(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if key.Matches(msg, keys.Escape) {
 		m.closeModal()
@@ -570,13 +449,7 @@ func (m *model) updateForm(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		m.closeModal()
 		m.refreshList()
-		m.list.selectedID = result.ID
-		for i, item := range m.list.items {
-			if item.id() == result.ID {
-				m.list.selected = i
-				break
-			}
-		}
+		m.selectProfileByID(result.ID)
 		m.toast = "Saved"
 		return m, nil
 	case huh.StateAborted:
@@ -587,16 +460,10 @@ func (m *model) updateForm(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-// openDeleteConfirm opens a yes/no confirmation for deleting the currently
-// selected profile.
 func (m *model) openDeleteConfirm() (tea.Model, tea.Cmd) {
 	m.clearTransientMessages()
-	if m.list.selectedID == "" {
-		return m, nil
-	}
-	item, ok := m.core.Profile(m.list.selectedID)
+	item, ok := m.selectedProfile()
 	if !ok {
-		m.toast = "profile no longer exists"
 		return m, nil
 	}
 	m.confirm = screens.NewConfirm(fmt.Sprintf("Delete profile %q?", item.Name))
@@ -605,8 +472,6 @@ func (m *model) openDeleteConfirm() (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// updateConfirm forwards a key message to the active confirmation prompt
-// and, once resolved, performs (or cancels) the guarded action.
 func (m *model) updateConfirm(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	resolved, confirmed := m.confirm.HandleKey(msg)
 	if !resolved {
@@ -638,17 +503,10 @@ func (m *model) updateConfirm(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// openExitNodePicker opens the Tailscale exit-node picker for the currently
-// selected profile. It is a no-op (with a toast) for WireGuard profiles,
-// since exit-node selection is Tailscale-only.
 func (m *model) openExitNodePicker() (tea.Model, tea.Cmd) {
 	m.clearTransientMessages()
-	if m.list.selectedID == "" {
-		return m, nil
-	}
-	item, ok := m.core.Profile(m.list.selectedID)
+	item, ok := m.selectedProfile()
 	if !ok {
-		m.toast = "profile no longer exists"
 		return m, nil
 	}
 	if !item.IsTailscale() {
@@ -663,8 +521,6 @@ func (m *model) openExitNodePicker() (tea.Model, tea.Cmd) {
 	return m, screens.LoadExitNodesCmd(context.Background(), m.core, item.ID)
 }
 
-// updateExitNode forwards a key message to the active exit-node picker,
-// handling list navigation and selection.
 func (m *model) updateExitNode(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if key.Matches(msg, keys.Escape) {
 		m.closeModal()
@@ -704,8 +560,6 @@ func (m *model) updateExitNode(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-// doLogin handles the Login keybinding for the currently selected profile,
-// calling core.Login directly with no intervening form.
 func (m *model) doLogin() {
 	m.clearTransientMessages()
 	if m.list.selectedID == "" {
@@ -720,8 +574,6 @@ func (m *model) doLogin() {
 	m.toast = "Login started"
 }
 
-// doLogout handles the Logout keybinding for the currently selected
-// profile, calling core.Logout directly with no intervening form.
 func (m *model) doLogout() (tea.Model, tea.Cmd) {
 	m.clearTransientMessages()
 	if m.list.selectedID == "" {
@@ -737,8 +589,6 @@ func (m *model) doLogout() (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// openImportPrompt opens the path-prompt modal for importing profiles from
-// a file.
 func (m *model) openImportPrompt() (tea.Model, tea.Cmd) {
 	m.clearTransientMessages()
 	m.pathPrompt = screens.NewPathPrompt("Import from file:", "")
@@ -747,9 +597,6 @@ func (m *model) openImportPrompt() (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// openExportPrompt opens the path-prompt modal for exporting all current
-// profiles to a file. Exporting all profiles is the v1 default scope; a
-// dedicated "export selected" affordance is left for a future iteration.
 func (m *model) openExportPrompt() (tea.Model, tea.Cmd) {
 	m.clearTransientMessages()
 	m.pathPrompt = screens.NewPathPrompt("Export to file:", "wireproxy-profiles.json")
@@ -758,8 +605,6 @@ func (m *model) openExportPrompt() (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// updateImportExport forwards a key message to the active path-prompt
-// modal and, on Enter, performs the import or export.
 func (m *model) updateImportExport(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if key.Matches(msg, keys.Escape) {
 		m.closeModal()
@@ -783,20 +628,14 @@ func (m *model) updateImportExport(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 			m.refreshList()
 			if len(imported) > 0 {
-				m.list.selectedID = imported[0].ID
-				for i, item := range m.list.items {
-					if item.id() == imported[0].ID {
-						m.list.selected = i
-						break
-					}
-				}
+				m.selectProfileByID(imported[0].ID)
 			}
 			m.toast = fmt.Sprintf("Imported %d profile(s) from %s", len(imported), filepath.Base(path))
 		case importExportExport:
 			profiles := m.core.Profiles()
-			ids := make([]string, 0, len(profiles))
-			for _, p := range profiles {
-				ids = append(ids, p.ID)
+			ids := make([]string, len(profiles))
+			for i, p := range profiles {
+				ids[i] = p.ID
 			}
 			err := screens.ExportToPath(m.core, path, ids)
 			if err != nil {
@@ -812,9 +651,6 @@ func (m *model) updateImportExport(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-// updateHelp handles the key that closes the full-help overlay: '?' toggles
-// it off again, and esc also closes it. Any other key is ignored while the
-// overlay is open.
 func (m *model) updateHelp(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if key.Matches(msg, keys.Help) || key.Matches(msg, keys.Escape) {
 		m.mode = modeList
@@ -823,27 +659,29 @@ func (m *model) updateHelp(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// clearTransientMessages clears any error banner or toast message. It is
-// called whenever a new action begins, so a stale message from a prior
-// action does not linger on screen.
 func (m *model) clearTransientMessages() {
 	m.lastActionErr = nil
 	m.toast = ""
 }
 
-// doConnect handles the Connect keybinding for the currently selected
-// profile, respecting RuntimeLocked to avoid firing a redundant call into a
-// profile that is already starting or stopping.
-func (m *model) doConnect() {
+func (m *model) selectedUnlockedID() (string, bool) {
 	m.clearTransientMessages()
 	if m.list.selectedID == "" {
-		return
+		return "", false
 	}
 	if m.core.RuntimeLocked(m.list.selectedID) {
 		m.toast = "profile is starting/stopping, please wait"
+		return "", false
+	}
+	return m.list.selectedID, true
+}
+
+func (m *model) doConnect() {
+	id, ok := m.selectedUnlockedID()
+	if !ok {
 		return
 	}
-	err := m.core.Connect(m.list.selectedID)
+	err := m.core.Connect(id)
 	if err != nil {
 		m.lastActionErr = err
 		return
@@ -851,7 +689,6 @@ func (m *model) doConnect() {
 	m.refreshList()
 }
 
-// doConnectAll handles the ConnectAll keybinding.
 func (m *model) doConnectAll() {
 	m.clearTransientMessages()
 	err := m.core.ConnectAll()
@@ -862,19 +699,12 @@ func (m *model) doConnectAll() {
 	m.refreshList()
 }
 
-// doDisconnect handles the Disconnect keybinding for the currently selected
-// profile, respecting RuntimeLocked to avoid firing a redundant call into a
-// profile that is already starting or stopping.
 func (m *model) doDisconnect() {
-	m.clearTransientMessages()
-	if m.list.selectedID == "" {
+	id, ok := m.selectedUnlockedID()
+	if !ok {
 		return
 	}
-	if m.core.RuntimeLocked(m.list.selectedID) {
-		m.toast = "profile is starting/stopping, please wait"
-		return
-	}
-	m.core.Disconnect(m.list.selectedID)
+	m.core.Disconnect(id)
 	m.refreshList()
 }
 
@@ -882,21 +712,15 @@ func (m *model) moveSelection(delta int) {
 	if len(m.list.items) == 0 {
 		return
 	}
-	next := max(m.list.selected+delta, 0)
-	if next >= len(m.list.items) {
-		next = len(m.list.items) - 1
-	}
+	next := min(max(m.list.selected+delta, 0), len(m.list.items)-1)
 	if next == m.list.selected {
 		return
 	}
 	m.list.selected = next
-	m.list.selectedID = m.list.items[next].id()
+	m.list.selectedID = m.list.items[next].ID()
 	m.refreshLogView(true)
 }
 
-// applyLayout resizes the log viewport to fit the current terminal
-// dimensions. A fixed side-by-side layout is used per Task 4's scope; Task
-// 9 covers resize polish.
 func (m *model) applyLayout() {
 	if m.width <= 0 || m.height <= 0 {
 		return
@@ -920,55 +744,52 @@ func (m *model) render() string {
 		return ""
 	}
 
-	var banner string
+	var banner strings.Builder
 	if m.loadErr != nil {
-		banner += errorBannerStyle.Render(fmt.Sprintf("Failed to load profiles: %v", m.loadErr)) + "\n\n"
+		banner.WriteString(errorBannerStyle.Render(fmt.Sprintf("Failed to load profiles: %v", m.loadErr)))
+		banner.WriteString("\n\n")
 	}
 	if m.lastActionErr != nil {
-		banner += errorBannerStyle.Render(fmt.Sprintf("Action failed: %v", m.lastActionErr)) + "\n\n"
+		banner.WriteString(errorBannerStyle.Render(fmt.Sprintf("Action failed: %v", m.lastActionErr)))
+		banner.WriteString("\n\n")
 	}
 	if m.toast != "" {
-		banner += toastStyle.Render(m.toast) + "\n\n"
-	}
-
-	if m.mode == modeHelp {
-		return banner + titleStyle.Render("Wireproxy GUI — Help") + "\n\n" + screens.FullHelpView(keys, m.helpWidth())
+		banner.WriteString(toastStyle.Render(m.toast))
+		banner.WriteString("\n\n")
 	}
 
 	if overlay, ok := m.modalView(); ok {
-		return banner + overlay
+		return banner.String() + overlay
 	}
 
 	if len(m.list.items) == 0 {
-		return banner + emptyStateStyle.Render(
+		return banner.String() + emptyStateStyle.Render(
 			"No profiles yet. Press 'a' to add a WireGuard or Tailscale profile.",
 		)
 	}
 
-	var body string
-	var bodySb930 strings.Builder
+	var body strings.Builder
 	for i, item := range m.list.items {
-		line := item.title() + "  " + item.description()
+		line := item.Title() + "  " + item.Description()
 		if i == m.list.selected {
-			line = selectedItemStyle.Render("> " + item.title() + "  " + item.description())
+			body.WriteString(selectedItemStyle.Render("> " + line))
 		} else {
-			line = "  " + line
+			body.WriteString("  ")
+			body.WriteString(line)
 		}
-		bodySb930.WriteString(line + "\n")
+		body.WriteByte('\n')
 	}
-	body += bodySb930.String()
 
-	listPane := sidebarStyle.Render(body)
+	listPane := sidebarStyle.Render(body.String())
 	detailPane := detailStyle.Render(m.renderDetail())
 	logPane := logViewportStyle.Render(m.logView.View())
 
 	rightColumn := lipgloss.JoinVertical(lipgloss.Left, detailPane, logPane)
 	panes := lipgloss.JoinHorizontal(lipgloss.Top, listPane, rightColumn)
 
-	return banner + titleStyle.Render("Wireproxy GUI — Profiles") + "\n\n" + panes
+	return banner.String() + titleStyle.Render("Wireproxy GUI — Profiles") + "\n\n" + panes
 }
 
-// helpWidth returns a reasonable width to wrap the full-help overlay to.
 func (m *model) helpWidth() int {
 	if m.width > 0 {
 		return m.width
@@ -976,34 +797,33 @@ func (m *model) helpWidth() int {
 	return 80
 }
 
-// modalView renders the currently active modal/form (add/edit form, delete
-// confirmation, exit-node picker, or import/export path prompt), if any,
-// in place of the profile list view. It returns ok=false when modeList is
-// active and the plain list view should be rendered instead.
 func (m *model) modalView() (string, bool) {
+	var title, content string
 	switch m.mode {
+	case modeHelp:
+		title, content = "Help", screens.FullHelpView(keys, m.helpWidth())
 	case modeForm:
-		title := "Edit profile"
+		title = "Edit profile"
 		if m.form.IsNew() {
 			title = "Add profile"
 		}
-		return titleStyle.Render("Wireproxy GUI — "+title) + "\n\n" + m.form.Form().View(), true
+		content = m.form.Form().View()
 	case modeConfirm:
-		return titleStyle.Render("Wireproxy GUI — Confirm") + "\n\n" + m.confirm.View(), true
+		title, content = "Confirm", m.confirm.View()
 	case modeExitNode:
-		return titleStyle.Render("Wireproxy GUI — Exit node") + "\n\n" + m.exitNode.View(), true
+		title, content = "Exit node", m.exitNode.View()
 	case modeImportExport:
-		return titleStyle.Render("Wireproxy GUI — Path") + "\n\n" + m.pathPrompt.View(), true
+		title, content = "Path", m.pathPrompt.View()
 	case modeForwards:
-		return titleStyle.Render("Wireproxy GUI — Local forwards") + "\n\n" + m.forwards.View(), true
+		title, content = "Local forwards", m.forwards.View()
 	case modeService:
-		return titleStyle.Render("Wireproxy GUI — Start on Login") + "\n\n" + m.serviceModel.View(), true
+		title, content = "Start on Login", m.serviceModel.View()
+	default:
+		return "", false
 	}
-	return "", false
+	return titleStyle.Render("Wireproxy GUI — "+title) + "\n\n" + content, true
 }
 
-// renderDetail renders the right-hand detail pane content for the currently
-// selected profile: name, backend kind, bind address, and status.
 func (m *model) renderDetail() string {
 	if m.list.selected < 0 || m.list.selected >= len(m.list.items) {
 		return "No profile selected"
@@ -1011,17 +831,17 @@ func (m *model) renderDetail() string {
 	item := m.list.items[m.list.selected]
 
 	kind := "WireGuard"
-	if item.profile.IsTailscale() {
+	if item.Profile.IsTailscale() {
 		kind = "Tailscale"
 	}
 
-	glyph, style := statusGlyph(item.status)
-	statusLine := style.Render(glyph) + " " + string(item.status)
+	glyph, style := screens.StatusGlyph(item.Status)
+	statusLine := style.Render(glyph) + " " + string(item.Status)
 
 	lines := []string{
-		detailLabelStyle.Render("Name:") + " " + item.profile.Name,
+		detailLabelStyle.Render("Name:") + " " + item.Profile.Name,
 		detailLabelStyle.Render("Kind:") + " " + kind,
-		detailLabelStyle.Render("Bind Address:") + " " + item.profile.BindAddress(),
+		detailLabelStyle.Render("Bind Address:") + " " + item.Profile.BindAddress(),
 		detailLabelStyle.Render("Status:") + " " + statusLine,
 	}
 	return strings.Join(lines, "\n")

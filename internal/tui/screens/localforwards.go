@@ -3,6 +3,8 @@ package screens
 import (
 	"fmt"
 	"net"
+	"net/netip"
+	"slices"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -82,8 +84,7 @@ func (p *LocalForwardsPanel) OpenForm(edit bool) tea.Cmd {
 	p.Err, p.editing = "", nil
 	p.protocol, p.listen, p.target = string(profile.PortForwardTCP), "127.0.0.1:", ""
 	if rule, ok := p.Selected(); edit && ok {
-		key := rule.Key()
-		p.editing = &key
+		p.editing = new(rule.Key())
 		p.protocol, p.listen, p.target = string(rule.Protocol), rule.ListenAddr, rule.TargetAddr
 	}
 	p.buildForm()
@@ -145,7 +146,7 @@ func (p *LocalForwardsPanel) handleListKey(msg tea.KeyPressMsg) (LocalForwardsAc
 		return LocalForwardsNone, p.OpenForm(true)
 	case "d", "x":
 		if rule, ok := p.Selected(); ok {
-			p.confirm = NewConfirm(fmt.Sprintf("Remove %s %s?%s", strings.ToUpper(string(rule.Protocol)), rule.ListenAddr, p.removeNote()))
+			p.confirm = NewConfirm("Remove " + strings.ToUpper(string(rule.Protocol)) + " " + rule.ListenAddr + "?" + p.removeNote())
 		}
 	case "r":
 		return LocalForwardsRetry, nil
@@ -210,18 +211,18 @@ func (p *LocalForwardsPanel) status(rule profile.LocalForward) string {
 	if !p.Running {
 		return "saved, not connected"
 	}
-	for _, s := range p.States {
-		if s.Key == rule.Key() {
-			if s.Status == connection.LocalForwardError {
-				return "error: " + s.Err
-			}
-			if s.Err != "" {
-				return "active, last dial failed: " + s.Err + pathText(s.Path)
-			}
-			return "active" + pathText(s.Path)
-		}
+	i := slices.IndexFunc(p.States, func(s connection.LocalForwardState) bool { return s.Key == rule.Key() })
+	if i < 0 {
+		return "starting"
 	}
-	return "starting"
+	s := p.States[i]
+	if s.Status == connection.LocalForwardError {
+		return "error: " + s.Err
+	}
+	if s.Err != "" {
+		return "active, last dial failed: " + s.Err + pathText(s.Path)
+	}
+	return "active" + pathText(s.Path)
 }
 
 func pathText(path connection.PeerPath) string {
@@ -279,6 +280,6 @@ func (p *LocalForwardsPanel) listView(b *strings.Builder) {
 }
 
 func isLoopback(host string) bool {
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.Unmap().IsLoopback()
 }

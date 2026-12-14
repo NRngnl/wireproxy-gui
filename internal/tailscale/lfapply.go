@@ -2,6 +2,7 @@ package tailscale
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/NRngnl/wireproxy-gui/internal/localforward"
@@ -33,21 +34,19 @@ func (p *process) startLocalForwards(ctx context.Context, node tsNode, timeouts 
 	set.Apply(rules)
 }
 
-func (r *Runner) localForwardSet(profileID string) *localforward.Set {
-	r.mu.Lock()
-	proc := r.procs[strings.TrimSpace(profileID)]
-	r.mu.Unlock()
+func (r *Runner) localForwardRefs(profileID string) (*localforward.Set, *peerView) {
+	proc := r.process(strings.TrimSpace(profileID))
 	if proc == nil {
-		return nil
+		return nil, nil
 	}
 	proc.mu.Lock()
 	defer proc.mu.Unlock()
-	return proc.localForwards
+	return proc.localForwards, proc.peers
 }
 
 // ApplyLocalForwards reconciles the running profile's local forwards with next, which must be normalized and validated.
 func (r *Runner) ApplyLocalForwards(_ context.Context, profileID string, next []profile.LocalForward) error {
-	set := r.localForwardSet(profileID)
+	set, _ := r.localForwardRefs(profileID)
 	if set == nil {
 		return ErrNotRunning
 	}
@@ -57,27 +56,18 @@ func (r *Runner) ApplyLocalForwards(_ context.Context, profileID string, next []
 
 // RetryLocalForward rebinds a local forward that is in the error state.
 func (r *Runner) RetryLocalForward(profileID string, key profile.LocalForwardKey) {
-	if set := r.localForwardSet(profileID); set != nil {
+	if set, _ := r.localForwardRefs(profileID); set != nil {
 		set.Retry(key)
 	}
 }
 
 // LocalForwardStates returns the live state of each local forward of a running profile.
 func (r *Runner) LocalForwardStates(profileID string) []localforward.State {
-	set := r.localForwardSet(profileID)
+	set, peers := r.localForwardRefs(profileID)
 	if set == nil {
 		return nil
 	}
 	states := set.States()
-	r.mu.Lock()
-	proc := r.procs[strings.TrimSpace(profileID)]
-	r.mu.Unlock()
-	if proc == nil {
-		return states
-	}
-	proc.mu.Lock()
-	peers := proc.peers
-	proc.mu.Unlock()
 	if peers == nil {
 		return states
 	}
@@ -94,15 +84,7 @@ func (r *Runner) LocalForwardStates(profileID string) []localforward.State {
 
 // LocalForwardTargets lists the DNS names of the tailnet peers of a running profile.
 func (r *Runner) LocalForwardTargets(profileID string) []string {
-	r.mu.Lock()
-	proc := r.procs[strings.TrimSpace(profileID)]
-	r.mu.Unlock()
-	if proc == nil {
-		return nil
-	}
-	proc.mu.Lock()
-	peers := proc.peers
-	proc.mu.Unlock()
+	_, peers := r.localForwardRefs(profileID)
 	if peers == nil {
 		return nil
 	}
@@ -112,7 +94,5 @@ func (r *Runner) LocalForwardTargets(profileID string) []string {
 	if err != nil {
 		return nil
 	}
-	names := make([]string, len(idx.names))
-	copy(names, idx.names)
-	return names
+	return slices.Clone(idx.names)
 }

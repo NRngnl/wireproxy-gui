@@ -66,37 +66,22 @@ func (r *Runner) Running(profileID string) bool {
 }
 
 func (r *Runner) ExitNodes(ctx context.Context, profileID string) ([]connection.ExitNode, error) {
-	r.mu.Lock()
-	kind, ok := r.backing[profileID]
-	r.mu.Unlock()
-	if ok {
-		return r.backendByKind(kind).ExitNodes(ctx, profileID)
-	}
-	if r.tailscale.Running(profileID) {
-		return r.tailscale.ExitNodes(ctx, profileID)
+	if backend, ok := r.runningBackend(profileID); ok {
+		return backend.ExitNodes(ctx, profileID)
 	}
 	return nil, connection.ErrExitNodesUnavailable
 }
 
 func (r *Runner) UpdateExitNode(ctx context.Context, profileID string, cfg profile.TailscaleConfig) error {
-	r.mu.Lock()
-	kind, ok := r.backing[profileID]
-	r.mu.Unlock()
-	if ok {
-		return r.backendByKind(kind).UpdateExitNode(ctx, profileID, cfg)
-	}
-	if r.tailscale.Running(profileID) {
-		return r.tailscale.UpdateExitNode(ctx, profileID, cfg)
+	if backend, ok := r.runningBackend(profileID); ok {
+		return backend.UpdateExitNode(ctx, profileID, cfg)
 	}
 	return connection.ErrExitNodesUnavailable
 }
 
 func (r *Runner) Logout(ctx context.Context, profileID string) error {
-	r.mu.Lock()
-	kind, ok := r.backing[profileID]
-	r.mu.Unlock()
-	if ok {
-		return r.backendByKind(kind).Logout(ctx, profileID)
+	if backend, ok := r.activeBackend(profileID); ok {
+		return backend.Logout(ctx, profileID)
 	}
 	return r.tailscale.Logout(ctx, profileID)
 }
@@ -140,27 +125,35 @@ func (r *Runner) LocalForwardTargets(profileID string) []string {
 }
 
 func (r *Runner) owner(profileID string) Backend {
-	r.mu.Lock()
-	kind, ok := r.backing[profileID]
-	r.mu.Unlock()
-	if ok {
-		return r.backendByKind(kind)
-	}
-	if r.tailscale.Running(profileID) {
-		return r.tailscale
+	if backend, ok := r.runningBackend(profileID); ok {
+		return backend
 	}
 	return r.wireguard
 }
 
-func (r *Runner) Stop(profileID string) bool {
+func (r *Runner) activeBackend(profileID string) (Backend, bool) {
 	r.mu.Lock()
 	kind, ok := r.backing[profileID]
 	r.mu.Unlock()
-	if ok {
-		stopped := r.backendByKind(kind).Stop(profileID)
-		if stopped {
-			return true
-		}
+	if !ok {
+		return nil, false
+	}
+	return r.backendByKind(kind), true
+}
+
+func (r *Runner) runningBackend(profileID string) (Backend, bool) {
+	if backend, ok := r.activeBackend(profileID); ok {
+		return backend, true
+	}
+	if r.tailscale.Running(profileID) {
+		return r.tailscale, true
+	}
+	return nil, false
+}
+
+func (r *Runner) Stop(profileID string) bool {
+	if backend, ok := r.activeBackend(profileID); ok && backend.Stop(profileID) {
+		return true
 	}
 	return r.wireguard.Stop(profileID) || r.tailscale.Stop(profileID)
 }

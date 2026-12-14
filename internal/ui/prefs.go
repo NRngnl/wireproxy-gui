@@ -20,7 +20,6 @@ func prefsPath() string {
 	return filepath.Join(dir, "wireproxy-gui", "gui.json")
 }
 
-// legacyFynePrefsPath is where the Fyne build stored its hideDockIcon preference on macOS.
 func legacyFynePrefsPath() string {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -30,9 +29,12 @@ func legacyFynePrefsPath() string {
 }
 
 func readPrefs(path string) (prefs, bool) {
+	if path == "" {
+		return prefs{}, false
+	}
 	var p prefs
 	data, err := os.ReadFile(path)
-	if path == "" || err != nil || json.Unmarshal(data, &p) != nil {
+	if err != nil || json.Unmarshal(data, &p) != nil {
 		return prefs{}, false
 	}
 	return p, true

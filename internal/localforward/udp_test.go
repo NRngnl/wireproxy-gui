@@ -76,13 +76,7 @@ func liveHeapBytes() uint64 {
 
 func TestUDPIdleSessionsHoldNoReplyBuffer(t *testing.T) {
 	s, remote := newGvisorUDPEcho(t)
-	var lc net.ListenConfig
-	probe, err := lc.ListenPacket(t.Context(), "udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	listen := probe.LocalAddr().String()
-	_ = probe.Close()
+	listen := freeUDPAddr(t)
 
 	var dials atomic.Int32
 	set := New(t.Context(), Dialer{UDP: func(_ context.Context, _ string) (net.Conn, error) {
@@ -151,12 +145,7 @@ func TestUDPIdleSessionsHoldNoReplyBuffer(t *testing.T) {
 		t.Fatalf("live heap per idle UDP session = %d B (want < %d B)", perSession, socksconn.UDPBufferSize/2)
 	}
 
-	probe2, err := lc.ListenPacket(t.Context(), "udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	listen2 := probe2.LocalAddr().String()
-	_ = probe2.Close()
+	listen2 := freeUDPAddr(t)
 	var idleDials atomic.Int32
 	idleSet := New(t.Context(), Dialer{UDP: func(_ context.Context, _ string) (net.Conn, error) {
 		idleDials.Add(1)
@@ -190,6 +179,18 @@ func TestUDPIdleSessionsHoldNoReplyBuffer(t *testing.T) {
 	if got := idleDials.Load(); got != 2 {
 		t.Fatalf("gvisor idle dials = %d, want 2", got)
 	}
+}
+
+func freeUDPAddr(tb testing.TB) string {
+	tb.Helper()
+	var lc net.ListenConfig
+	pc, err := lc.ListenPacket(tb.Context(), "udp", "127.0.0.1:0")
+	if err != nil {
+		tb.Fatal(err)
+	}
+	addr := pc.LocalAddr().String()
+	_ = pc.Close()
+	return addr
 }
 
 func startUDPEcho(t *testing.T) net.PacketConn {
@@ -254,17 +255,17 @@ func TestUDPPendingQueueIsBounded(t *testing.T) {
 	for range udpPendingPackets + 4 {
 		sess.enqueue([]byte("x"))
 	}
-	if got := len(sess.pending); got != udpPendingPackets {
+	if got := sess.pending.Len(); got != udpPendingPackets {
 		t.Fatalf("pending packets = %d, want %d", got, udpPendingPackets)
 	}
 	big := udpSession{}
 	big.enqueue(make([]byte, udpPendingBytes))
 	big.enqueue([]byte("y"))
-	if len(big.pending) != 1 || big.pendingBytes != udpPendingBytes {
-		t.Fatalf("pending = %d packets, %d bytes", len(big.pending), big.pendingBytes)
+	if big.pending.Len() != 1 || big.pending.Bytes() != udpPendingBytes {
+		t.Fatalf("pending = %d packets, %d bytes", big.pending.Len(), big.pending.Bytes())
 	}
-	if got := big.takePending(); len(got) != 1 || big.pending != nil || big.pendingBytes != 0 {
-		t.Fatalf("takePending left %d packets, %d bytes", len(big.pending), big.pendingBytes)
+	if got := big.takePending(); len(got) != 1 || big.pending.Len() != 0 || big.pending.Bytes() != 0 {
+		t.Fatalf("takePending left %d packets, %d bytes", big.pending.Len(), big.pending.Bytes())
 	}
 }
 

@@ -1,8 +1,5 @@
 //go:build linux
 
-// This file provides the linux Installer backend, driving a per-user
-// systemd instance (systemctl --user) as described in
-// docs/svcinstall-action-plan.md.
 package svcinstall
 
 import (
@@ -13,48 +10,22 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-
-	"github.com/NRngnl/wireproxy-gui/internal/profilejson"
 )
 
-// unitFileName is the systemd --user unit name installed and managed by
-// linuxInstaller.
 const unitFileName = "wireproxy-daemon.service"
 
-// linuxInstaller is the Installer backend for linux, using
-// `systemctl --user` against a per-user unit file.
 type linuxInstaller struct{}
 
 func newPlatformInstaller() Installer {
 	return linuxInstaller{}
 }
 
-// runCommand is the sole seam through which linuxInstaller touches the
-// OS to invoke systemctl. Tests swap this with a fake that records
-// invocations and returns canned output/errors, so no test ever talks
-// to a real systemd.
-var runCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
-	return cmd.CombinedOutput()
-}
-
-// unitDir returns the per-user systemd unit directory
-// (~/.config/systemd/user).
 func unitDir() (string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(home, ".config", "systemd", "user"), nil
+	return userHomeJoin(".config", "systemd", "user")
 }
 
-// unitPath returns the absolute path to the managed unit file.
 func unitPath() (string, error) {
-	dir, err := unitDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(dir, unitFileName), nil
+	return userHomeJoin(".config", "systemd", "user", unitFileName)
 }
 
 func (linuxInstaller) Supported() bool { return true }
@@ -65,19 +36,18 @@ func (linuxInstaller) Status(ctx context.Context) (Status, error) {
 		return Status{Detail: err.Error()}, err
 	}
 
-	status := Status{}
-	_, statErr := os.Stat(path)
-	if statErr == nil {
-		status.Installed = true
-		status.UnitPath = path
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return Status{Detail: statErr.Error()}, statErr
+	exists, err := fileExists(path)
+	if err != nil {
+		return Status{Detail: err.Error()}, err
 	}
 
-	if !status.Installed {
+	status := Status{}
+	if !exists {
 		status.Detail = "not installed"
 		return status, nil
 	}
+	status.Installed = true
+	status.UnitPath = path
 
 	enabled, enabledErr := systemctlQueryState(ctx, "is-enabled")
 	if enabledErr != nil {
@@ -104,12 +74,6 @@ func (linuxInstaller) Status(ctx context.Context) (Status, error) {
 	return status, nil
 }
 
-// systemctlQueryState runs `systemctl --user <subcommand> wireproxy-daemon.service`
-// for a boolean-outcome subcommand (is-enabled, is-active). systemctl's
-// own convention is a non-zero exit for a negative-but-successful query
-// (e.g. "disabled", "inactive", "not-found"), so a non-zero exit is only
-// escalated to a Go error when it looks like the systemctl invocation
-// itself failed (e.g. the binary was not found on $PATH).
 func systemctlQueryState(ctx context.Context, subcommand string) (bool, error) {
 	out, err := runCommand(ctx, "systemctl", "--user", subcommand, unitFileName)
 	trimmed := strings.TrimSpace(string(out))
@@ -118,36 +82,14 @@ func systemctlQueryState(ctx context.Context, subcommand string) (bool, error) {
 	}
 
 	if _, ok := errors.AsType[*exec.ExitError](err); ok {
-		// A recognized negative-but-successful query result: not an
-		// error, just false.
-		switch trimmed {
-		case "disabled", "inactive", "failed", "not-found", "unknown", "":
-			return false, nil
-		}
 		return false, nil
 	}
 
-	// Something other than a nonzero exit (binary not found, context
-	// cancellation, etc.) is a genuine invocation failure.
 	return false, fmt.Errorf("systemctl --user %s %s: %w", subcommand, unitFileName, err)
 }
 
 func (linuxInstaller) Install(ctx context.Context, opts Options) error {
-	storePath := opts.StorePath
-	if storePath == "" {
-		resolved, err := profilejson.DefaultStorePath()
-		if err != nil {
-			return err
-		}
-		storePath = resolved
-	}
-
-	err := checkLockBeforeInstall(storePath, opts.Force)
-	if err != nil {
-		return err
-	}
-
-	daemonBinaryPath, err := resolveDaemonBinaryPath(opts.DaemonBinaryPath)
+	storePath, daemonBinaryPath, err := prepareInstall(opts)
 	if err != nil {
 		return err
 	}
@@ -193,11 +135,9 @@ func (linuxInstaller) Uninstall(ctx context.Context) error {
 		return err
 	}
 
-	_, statErr := os.Stat(path)
-	if errors.Is(statErr, os.ErrNotExist) {
-		return nil
-	} else if statErr != nil {
-		return statErr
+	exists, err := fileExists(path)
+	if err != nil || !exists {
+		return err
 	}
 
 	err = systemctlTolerant(ctx, "stop")
@@ -222,16 +162,6 @@ func (linuxInstaller) Uninstall(ctx context.Context) error {
 	return nil
 }
 
-// systemctlTolerant runs `systemctl --user <subcommand> wireproxy-daemon.service`
-// for a mutating subcommand (stop, disable) during Uninstall, tolerating
-// "already stopped"/"already disabled" outcomes as success. Per
-// systemctl(1)/systemd.service(5), `systemctl stop` on a unit that is
-// already inactive, and `systemctl disable` on a unit that is already
-// disabled, both exit 0 (these are idempotent state-setting operations,
-// unlike the boolean-query subcommands is-enabled/is-active, which use
-// their exit code to report the queried state itself). A nonzero exit
-// here therefore indicates a genuine invocation failure (systemctl not
-// found, permission denied, unit file invalid, etc.) and is propagated.
 func systemctlTolerant(ctx context.Context, subcommand string) error {
 	_, err := runCommand(ctx, "systemctl", "--user", subcommand, unitFileName)
 	if err != nil {
