@@ -530,3 +530,324 @@ func BenchmarkIdleAssociateMemoryGvisor(b *testing.B) {
 	}
 	b.ReportMetric(heapPerTarget/float64(b.N), "heapB/target")
 }
+
+type benchSocksBufferPool struct {
+	pool sync.Pool
+}
+
+func newBenchSocksBufferPool() *benchSocksBufferPool {
+	return &benchSocksBufferPool{
+		pool: sync.Pool{
+			New: func() any { return new([BufferSize]byte) },
+		},
+	}
+}
+
+func (p *benchSocksBufferPool) Get() []byte {
+	return p.pool.Get().(*[BufferSize]byte)[:0]
+}
+
+func (p *benchSocksBufferPool) Put(b []byte) {
+	if cap(b) != BufferSize {
+		return
+	}
+	p.pool.Put((*[BufferSize]byte)(b[:BufferSize]))
+}
+
+func dialSocks5Connect(tb testing.TB, proxyAddr string, targetIP [4]byte, targetPort uint16) net.Conn {
+	tb.Helper()
+	var d net.Dialer
+	c, err := d.DialContext(context.Background(), "tcp", proxyAddr)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	req := []byte{
+		statute.VersionSocks5, 0x01, statute.MethodNoAuth,
+		statute.VersionSocks5, statute.CommandConnect, 0x00, statute.ATYPIPv4,
+		targetIP[0], targetIP[1], targetIP[2], targetIP[3],
+		byte(targetPort >> 8), byte(targetPort),
+	}
+	_, err = c.Write(req)
+	if err != nil {
+		_ = c.Close()
+		tb.Fatal(err)
+	}
+	reply := make([]byte, 12)
+	_, err = io.ReadFull(c, reply)
+	if err != nil {
+		_ = c.Close()
+		tb.Fatal(err)
+	}
+	if reply[0] != statute.VersionSocks5 || reply[1] != statute.MethodNoAuth || reply[3] != statute.RepSuccess {
+		_ = c.Close()
+		tb.Fatalf("socks5 connect reply = %x, want success", reply)
+	}
+	return c
+}
+
+func benchmarkSocks5ConnectIdle(b *testing.B, useConnectHandler bool) {
+	b.Helper()
+	const conns = 250
+	var heapPerConn, stackPerConn, goroutinesPerConn float64
+
+	for range b.N {
+		b.StopTimer()
+		ctx, cancel := context.WithCancel(context.Background())
+		s, gvisorAddr := newGvisorStack(b)
+		targetFull := tcpip.FullAddress{NIC: 1, Addr: gvisorAddr, Port: 8090}
+		targetLn, err := gonet.ListenTCP(s, targetFull, header.IPv4ProtocolNumber)
+		if err != nil {
+			b.Fatal(err)
+		}
+		targetAccepted := make(chan net.Conn, conns)
+		go func() {
+			for {
+				c, acceptErr := targetLn.Accept()
+				if acceptErr != nil {
+					return
+				}
+				targetAccepted <- c
+			}
+		}()
+
+		var lc net.ListenConfig
+		rawProxyLn, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+		if err != nil {
+			b.Fatal(err)
+		}
+		timeouts := Timeouts{}.WithDefaults()
+		proxyLn := WrapListener(rawProxyLn, timeouts.TCPIdle, timeouts.Drain)
+		stopLn := context.AfterFunc(ctx, func() { _ = proxyLn.Close() })
+
+		dialTarget := func(dialCtx context.Context) (net.Conn, error) {
+			c, dialErr := gonet.DialContextTCP(dialCtx, s, targetFull, header.IPv4ProtocolNumber)
+			if dialErr != nil {
+				return nil, dialErr
+			}
+			return WrapTCP(c, timeouts.TCPIdle, timeouts.Drain), nil
+		}
+
+		var srv *socks5.Server
+		if useConnectHandler {
+			srv = socks5.NewServer(
+				socks5.WithConnectHandle(ConnectHandler(ctx, func(reqCtx context.Context, _ string, _ *socks5.Request) (net.Conn, error) {
+					return dialTarget(reqCtx)
+				}, timeouts)),
+			)
+		} else {
+			srv = socks5.NewServer(
+				socks5.WithDial(func(reqCtx context.Context, _, _ string) (net.Conn, error) {
+					return dialTarget(reqCtx)
+				}),
+				socks5.WithBufferPool(newBenchSocksBufferPool()),
+			)
+		}
+		serveDone := make(chan struct{})
+		go func() {
+			_ = srv.Serve(proxyLn)
+			close(serveDone)
+		}()
+
+		runtime.GC()
+		runtime.GC()
+		var before runtime.MemStats
+		runtime.ReadMemStats(&before)
+		beforeGoroutines := runtime.NumGoroutine()
+
+		b.StartTimer()
+		clients := make([]net.Conn, 0, conns)
+		targets := make([]net.Conn, 0, conns)
+		ping := []byte("ping")
+		recv := make([]byte, len(ping))
+		proxyAddr := rawProxyLn.Addr().String()
+		for range conns {
+			c := dialSocks5Connect(b, proxyAddr, [4]byte{10, 0, 0, 1}, 8090)
+			tConn := <-targetAccepted
+			_, err = c.Write(ping)
+			if err != nil {
+				b.Fatal(err)
+			}
+			_, err = io.ReadFull(tConn, recv)
+			if err != nil {
+				b.Fatal(err)
+			}
+			clients = append(clients, c)
+			targets = append(targets, tConn)
+		}
+		b.StopTimer()
+
+		time.Sleep(50 * time.Millisecond)
+		runtime.GC()
+		runtime.GC()
+		var after runtime.MemStats
+		runtime.ReadMemStats(&after)
+		afterGoroutines := runtime.NumGoroutine()
+
+		heapPerConn += float64(int64(after.HeapAlloc)-int64(before.HeapAlloc)) / float64(conns)
+		stackPerConn += float64(int64(after.StackInuse)-int64(before.StackInuse)) / float64(conns)
+		goroutinesPerConn += float64(afterGoroutines-beforeGoroutines) / float64(conns)
+
+		for _, c := range clients {
+			resetLinger(c)
+			_ = c.Close()
+		}
+		for _, tc := range targets {
+			_ = tc.Close()
+		}
+		cancel()
+		stopLn()
+		_ = proxyLn.Close()
+		_ = targetLn.Close()
+		<-serveDone
+		time.Sleep(20 * time.Millisecond)
+		b.StartTimer()
+	}
+
+	b.ReportMetric(heapPerConn/float64(b.N), "heapB/conn")
+	b.ReportMetric(stackPerConn/float64(b.N), "stackB/conn")
+	b.ReportMetric(goroutinesPerConn/float64(b.N), "goroutines/conn")
+}
+
+func BenchmarkSocks5ConnectIdleMemory(b *testing.B) {
+	b.Run("Baseline", func(b *testing.B) {
+		benchmarkSocks5ConnectIdle(b, false)
+	})
+	b.Run("ConnectHandler", func(b *testing.B) {
+		benchmarkSocks5ConnectIdle(b, true)
+	})
+}
+
+func benchmarkSocks5ConnectThroughputMode(b *testing.B, useConnectHandler, useGvisor bool) {
+	b.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var (
+		targetLn   net.Listener
+		dialTarget func(context.Context) (net.Conn, error)
+		targetIP   [4]byte
+		targetPort uint16
+	)
+	timeouts := Timeouts{}.WithDefaults()
+	if useGvisor {
+		s, gvisorAddr := newGvisorStack(b)
+		full := tcpip.FullAddress{NIC: 1, Addr: gvisorAddr, Port: 8091}
+		ln, err := gonet.ListenTCP(s, full, header.IPv4ProtocolNumber)
+		if err != nil {
+			b.Fatal(err)
+		}
+		targetLn = ln
+		targetIP = [4]byte{10, 0, 0, 1}
+		targetPort = 8091
+		dialTarget = func(dialCtx context.Context) (net.Conn, error) {
+			c, dialErr := gonet.DialContextTCP(dialCtx, s, full, header.IPv4ProtocolNumber)
+			if dialErr != nil {
+				return nil, dialErr
+			}
+			return WrapTCP(c, timeouts.TCPIdle, timeouts.Drain), nil
+		}
+	} else {
+		var lc net.ListenConfig
+		ln, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+		if err != nil {
+			b.Fatal(err)
+		}
+		targetLn = ln
+		ta := ln.Addr().(*net.TCPAddr)
+		copy(targetIP[:], ta.IP.To4())
+		targetPort = uint16(ta.Port)
+		addrStr := ln.Addr().String()
+		var d net.Dialer
+		dialTarget = func(dialCtx context.Context) (net.Conn, error) {
+			c, dialErr := d.DialContext(dialCtx, "tcp", addrStr)
+			if dialErr != nil {
+				return nil, dialErr
+			}
+			return WrapTCP(c, timeouts.TCPIdle, timeouts.Drain), nil
+		}
+	}
+	defer targetLn.Close()
+
+	received := make(chan int64, 1)
+	go func() {
+		c, acceptErr := targetLn.Accept()
+		if acceptErr != nil {
+			received <- -1
+			return
+		}
+		defer c.Close()
+		n, _ := io.Copy(io.Discard, c)
+		received <- n
+	}()
+
+	var lc net.ListenConfig
+	rawProxyLn, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		b.Fatal(err)
+	}
+	proxyLn := WrapListener(rawProxyLn, timeouts.TCPIdle, timeouts.Drain)
+	stopLn := context.AfterFunc(ctx, func() { _ = proxyLn.Close() })
+	defer stopLn()
+	defer proxyLn.Close()
+
+	var srv *socks5.Server
+	if useConnectHandler {
+		srv = socks5.NewServer(
+			socks5.WithConnectHandle(ConnectHandler(ctx, func(reqCtx context.Context, _ string, _ *socks5.Request) (net.Conn, error) {
+				return dialTarget(reqCtx)
+			}, timeouts)),
+		)
+	} else {
+		srv = socks5.NewServer(
+			socks5.WithDial(func(reqCtx context.Context, _, _ string) (net.Conn, error) {
+				return dialTarget(reqCtx)
+			}),
+			socks5.WithBufferPool(newBenchSocksBufferPool()),
+		)
+	}
+	serveDone := make(chan struct{})
+	go func() {
+		_ = srv.Serve(proxyLn)
+		close(serveDone)
+	}()
+
+	client := dialSocks5Connect(b, rawProxyLn.Addr().String(), targetIP, targetPort)
+	defer client.Close()
+
+	chunk := make([]byte, benchChunk)
+	b.SetBytes(benchChunk)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		_, err = client.Write(chunk)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+	_ = client.(interface{ CloseWrite() error }).CloseWrite()
+	got := <-received
+	b.StopTimer()
+	if got != int64(b.N)*benchChunk {
+		b.Fatalf("received %d bytes, want %d", got, int64(b.N)*benchChunk)
+	}
+	resetLinger(client)
+	_ = client.Close()
+	cancel()
+	_ = proxyLn.Close()
+	<-serveDone
+}
+
+func BenchmarkSocks5ConnectThroughput(b *testing.B) {
+	b.Run("OS/Baseline", func(b *testing.B) {
+		benchmarkSocks5ConnectThroughputMode(b, false, false)
+	})
+	b.Run("OS/ConnectHandler", func(b *testing.B) {
+		benchmarkSocks5ConnectThroughputMode(b, true, false)
+	})
+	b.Run("OStoGvisor/Baseline", func(b *testing.B) {
+		benchmarkSocks5ConnectThroughputMode(b, false, true)
+	})
+	b.Run("OStoGvisor/ConnectHandler", func(b *testing.B) {
+		benchmarkSocks5ConnectThroughputMode(b, true, true)
+	})
+}

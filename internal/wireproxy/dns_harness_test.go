@@ -15,25 +15,39 @@ import (
 )
 
 var (
-	testClientAddr = netip.MustParseAddr("10.77.0.2")
-	testDNSAddr    = netip.MustParseAddr("10.77.0.53")
-	testAnswerV4   = netip.MustParseAddr("192.0.2.10")
-	testAnswerV6   = netip.MustParseAddr("2001:db8::10")
+	testClientAddr   = netip.MustParseAddr("10.77.0.2")
+	testClientAddrV6 = netip.MustParseAddr("fd77::2")
+	testDNSAddr      = netip.MustParseAddr("10.77.0.53")
+	testAnswerV4     = netip.MustParseAddr("192.0.2.10")
+	testAnswerV6     = netip.MustParseAddr("2001:db8::10")
 )
 
 type testDNSServer struct {
-	tnet    *netstack.Net
-	tun     *upstream.VirtualTun
-	queries atomic.Int64
-	ttl     uint32
-	delay   time.Duration
-	delayA  time.Duration
-	noA     bool
+	tnet        *netstack.Net
+	tun         *tunnel
+	upstreamTun *upstream.VirtualTun
+	queries     atomic.Int64
+	ttl         uint32
+	delay       time.Duration
+	delayA      time.Duration
+	delayAAAA   time.Duration
+	noA         bool
+	noAAAA      bool
 }
 
 func newTestDNSServer(tb testing.TB, ttl uint32) *testDNSServer {
 	tb.Helper()
-	clientDev, clientNet, err := netstack.CreateNetTUN([]netip.Addr{testClientAddr}, []netip.Addr{testDNSAddr}, 1420)
+	return newTestDNSServerAddrs(tb, ttl, []netip.Addr{testClientAddr}, "ipv4")
+}
+
+func newDualStackTestDNSServer(tb testing.TB, ttl uint32, strategy string) *testDNSServer {
+	tb.Helper()
+	return newTestDNSServerAddrs(tb, ttl, []netip.Addr{testClientAddr, testClientAddrV6}, strategy)
+}
+
+func newTestDNSServerAddrs(tb testing.TB, ttl uint32, clientAddrs []netip.Addr, strategy string) *testDNSServer {
+	tb.Helper()
+	clientDev, clientNet, err := netstack.CreateNetTUN(clientAddrs, []netip.Addr{testDNSAddr}, 1420)
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -48,13 +62,23 @@ func newTestDNSServer(tb testing.TB, ttl uint32) *testDNSServer {
 	go pumpPackets(clientDev, serverDev)
 	go pumpPackets(serverDev, clientDev)
 
+	conf := &upstream.DeviceConfig{
+		Endpoint: clientAddrs,
+		DNS:      []netip.Addr{testDNSAddr},
+	}
+	resolveConf := &upstream.ResolveConfig{ResolveStrategy: strategy}
 	srv := &testDNSServer{
 		tnet: clientNet,
 		ttl:  ttl,
-		tun: &upstream.VirtualTun{
+		tun: &tunnel{
+			net:           clientNet,
+			conf:          conf,
+			resolveConfig: resolveConf,
+		},
+		upstreamTun: &upstream.VirtualTun{
 			Tnet:          clientNet,
-			Conf:          &upstream.DeviceConfig{DNS: []netip.Addr{testDNSAddr}},
-			ResolveConfig: &upstream.ResolveConfig{ResolveStrategy: "ipv4"},
+			Conf:          conf,
+			ResolveConfig: resolveConf,
 		},
 	}
 	conn, err := serverNet.ListenUDPAddrPort(netip.AddrPortFrom(testDNSAddr, 53))
@@ -101,8 +125,11 @@ func (s *testDNSServer) serve(conn interface {
 		s.queries.Add(1)
 		reply := s.reply(query)
 		delay := s.delay
-		if query.Questions[0].Type == dnsmessage.TypeA {
+		switch query.Questions[0].Type {
+		case dnsmessage.TypeA:
 			delay += s.delayA
+		case dnsmessage.TypeAAAA:
+			delay += s.delayAAAA
 		}
 		if delay > 0 {
 			go func() {
@@ -131,8 +158,10 @@ func (s *testDNSServer) reply(query dnsmessage.Message) []byte {
 			msg.Answers = append(msg.Answers, dnsmessage.Resource{Header: header, Body: &dnsmessage.AResource{A: testAnswerV4.As4()}})
 		}
 	case dnsmessage.TypeAAAA:
-		header.Type = dnsmessage.TypeAAAA
-		msg.Answers = append(msg.Answers, dnsmessage.Resource{Header: header, Body: &dnsmessage.AAAAResource{AAAA: testAnswerV6.As16()}})
+		if !s.noAAAA {
+			header.Type = dnsmessage.TypeAAAA
+			msg.Answers = append(msg.Answers, dnsmessage.Resource{Header: header, Body: &dnsmessage.AAAAResource{AAAA: testAnswerV6.As16()}})
+		}
 	}
 	packed, err := msg.Pack()
 	if err != nil {

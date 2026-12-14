@@ -8,6 +8,9 @@ import (
 )
 
 func copyFromOS(dst, src *Conn, rawConn syscall.RawConn) {
+	rw := newRelayWriter(dst)
+	defer rw.close()
+
 	var ready bool
 	waitFn := func(uintptr) bool {
 		if ready {
@@ -38,7 +41,7 @@ func copyFromOS(dst, src *Conn, rawConn syscall.RawConn) {
 		bufPtr := tcpBufferPool.Get().(*[]byte)
 		n, readErr := src.Read(*bufPtr)
 		if n > 0 {
-			_, writeErr := dst.Write((*bufPtr)[:n])
+			writeErr := rw.write((*bufPtr)[:n])
 			tcpBufferPool.Put(bufPtr)
 			if writeErr != nil {
 				return

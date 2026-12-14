@@ -11,7 +11,7 @@ import (
 
 func benchLookupFunc(tb testing.TB, srv *testDNSServer, _ bool) func(context.Context, string) (netip.Addr, error) {
 	cache := newDNSCache(tb.Context(), 5*time.Second, func(ctx context.Context, host string) (netip.Addr, time.Duration, error) {
-		return lookupTunnel(ctx, srv.tnet, srv.tun.Conf.DNS, host, false)
+		return lookupTunnel(ctx, srv.tnet, srv.tun.conf.DNS, host, false)
 	})
 	return cache.lookup
 }
@@ -23,9 +23,22 @@ func benchResolver(tb testing.TB, srv *testDNSServer) interface {
 	return boundedResolver{
 		parentCtx: tb.Context(),
 		timeout:   5 * time.Second,
+		cache:     r.newTunnelDNSCache(tb.Context(), srv.tun, 5*time.Second),
+	}
+}
+
+func benchUpstreamResolver(tb testing.TB, srv *testDNSServer) interface {
+	Resolve(context.Context, string) (context.Context, net.IP, error)
+} {
+	return boundedResolver{
+		parentCtx: tb.Context(),
+		timeout:   5 * time.Second,
 		cache: newDNSCache(tb.Context(), 5*time.Second, func(ctx context.Context, name string) (netip.Addr, time.Duration, error) {
-			addr, err := r.resolveTun(ctx, srv.tun, name)
-			return addr, dnsDefaultTTL, err
+			addr, err := srv.upstreamTun.ResolveAddrWithContext(ctx, name)
+			if err != nil {
+				return netip.Addr{}, 0, err
+			}
+			return *addr, dnsDefaultTTL, nil
 		}),
 	}
 }
@@ -128,6 +141,49 @@ func BenchmarkBoundedResolver(b *testing.B) {
 		})
 		b.ReportMetric(float64(srv.queries.Load())/float64(b.N), "dnsq/op")
 	})
+}
+
+func BenchmarkDNSCompareDualStack(b *testing.B) {
+	cases := []struct {
+		name      string
+		delay     time.Duration
+		delayAAAA time.Duration
+	}{
+		{name: "cold"},
+		{name: "cold-slow-aaaa", delay: time.Millisecond, delayAAAA: 8 * time.Millisecond},
+	}
+	for _, tc := range cases {
+		b.Run("upstream_"+tc.name, func(b *testing.B) {
+			srv := newDualStackTestDNSServer(b, 60, "ipv4")
+			srv.delay, srv.delayAAAA = tc.delay, tc.delayAAAA
+			resolver := benchUpstreamResolver(b, srv)
+			b.ReportAllocs()
+			i := 0
+			for b.Loop() {
+				ctx, _, err := resolver.Resolve(b.Context(), "u"+strconv.Itoa(i)+".example")
+				if err != nil {
+					b.Fatal(err)
+				}
+				releaseResolve(ctx)
+				i++
+			}
+		})
+		b.Run("unified_"+tc.name, func(b *testing.B) {
+			srv := newDualStackTestDNSServer(b, 60, "ipv4")
+			srv.delay, srv.delayAAAA = tc.delay, tc.delayAAAA
+			resolver := benchResolver(b, srv)
+			b.ReportAllocs()
+			i := 0
+			for b.Loop() {
+				ctx, _, err := resolver.Resolve(b.Context(), "u"+strconv.Itoa(i)+".example")
+				if err != nil {
+					b.Fatal(err)
+				}
+				releaseResolve(ctx)
+				i++
+			}
+		})
+	}
 }
 
 func releaseResolve(ctx context.Context) {

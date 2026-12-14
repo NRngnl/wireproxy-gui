@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,35 +18,53 @@ import (
 
 var errNamedTargetNeedsDNS = errors.New("local forward target is a name but the WireGuard config has no DNS; set DNS in the WireGuard config or use an IP")
 
-func tunDialer(ctx context.Context, tun *upstream.VirtualTun, timeout time.Duration) localforward.Dialer {
+func tunDialer(ctx context.Context, tun *tunnel, timeout time.Duration) localforward.Dialer {
 	var cache *dnsCache
-	if !tun.SystemDNS {
-		ipv6Usable := tunnelHasIPv6(tun.Conf)
-		cache = newDNSCache(ctx, timeout, func(lookupCtx context.Context, host string) (netip.Addr, time.Duration, error) {
-			return lookupTunnel(lookupCtx, tun.Tnet, tun.Conf.DNS, host, ipv6Usable)
-		})
+	if tun != nil && !tun.systemDNS {
+		cache = tun.dns
+		if cache == nil {
+			cache = newDNSCache(ctx, timeout, func(lookupCtx context.Context, host string) (netip.Addr, time.Duration, error) {
+				return resolveTunnelHost(lookupCtx, tun, host)
+			})
+		}
 	}
 	dial := func(network string) func(context.Context, string) (net.Conn, error) {
-		return func(ctx context.Context, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
+		return func(dialCtx context.Context, addr string) (net.Conn, error) {
+			ap, err := netip.ParseAddrPort(addr)
+			if err == nil {
+				return dialAddrPort(dialCtx, tun.net, network, ap)
+			}
+			host, portStr, err := net.SplitHostPort(addr)
 			if err != nil {
 				return nil, err
 			}
-			_, parseErr := netip.ParseAddr(host)
-			if parseErr != nil {
-				if cache == nil {
-					return nil, errNamedTargetNeedsDNS
-				}
-				ip, err := cache.lookup(ctx, host)
-				if err != nil {
-					return nil, err
-				}
-				addr = net.JoinHostPort(ip.String(), port)
+			port, err := strconv.ParseUint(portStr, 10, 16)
+			if err != nil {
+				return nil, &net.OpError{Op: "dial", Net: network, Err: errInvalidPort}
 			}
-			return tun.Tnet.DialContext(ctx, network, addr)
+			if cache == nil {
+				return nil, errNamedTargetNeedsDNS
+			}
+			ip, err := cache.lookup(dialCtx, host)
+			if err != nil {
+				return nil, err
+			}
+			return dialAddrPort(dialCtx, tun.net, network, netip.AddrPortFrom(ip, uint16(port)))
 		}
 	}
 	return localforward.Dialer{TCP: dial("tcp"), UDP: dial("udp")}
+}
+
+func tunnelHasIPv4(conf *upstream.DeviceConfig) bool {
+	if conf == nil {
+		return false
+	}
+	for _, addr := range conf.Endpoint {
+		if addr.Is4() || addr.Is4In6() {
+			return true
+		}
+	}
+	return false
 }
 
 func tunnelHasIPv6(conf *upstream.DeviceConfig) bool {
@@ -60,7 +79,7 @@ func tunnelHasIPv6(conf *upstream.DeviceConfig) bool {
 	return false
 }
 
-func (p *process) startLocalForwards(ctx context.Context, tun *upstream.VirtualTun, timeouts socksconn.Timeouts, rules []profile.LocalForward, changed func()) {
+func (p *process) startLocalForwards(ctx context.Context, tun *tunnel, timeouts socksconn.Timeouts, rules []profile.LocalForward, changed func()) {
 	set := localforward.New(ctx, tunDialer(ctx, tun, timeouts.WithDefaults().Dial), timeouts, changed)
 	p.mu.Lock()
 	closed := p.closed

@@ -20,6 +20,8 @@ import (
 	socks5 "github.com/things-go/go-socks5"
 	upstream "github.com/windtf/wireproxy"
 	"golang.zx2c4.com/wireguard/device"
+	"golang.zx2c4.com/wireguard/tun"
+	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 )
 
 var (
@@ -29,7 +31,49 @@ var (
 
 	errInvalidPersistentKeepalive   = errors.New("PersistentKeepalive must be between 0 and 65535")
 	errDuplicatePersistentKeepalive = errors.New("duplicate PersistentKeepalive in [Peer]")
+	errAddressFamilyMismatch        = errors.New("address family does not match network")
+	errInvalidPort                  = errors.New("port must be numeric")
+	errTunnelUnavailable            = errors.New("wireguard tunnel network is unavailable")
 )
+
+type tunnelNet interface {
+	DialContext(ctx context.Context, network, address string) (net.Conn, error)
+	DialContextTCPAddrPort(ctx context.Context, addr netip.AddrPort) (*gonet.TCPConn, error)
+	DialUDPAddrPort(laddr, raddr netip.AddrPort) (*gonet.UDPConn, error)
+}
+
+type tunnel struct {
+	net           tunnelNet
+	dev           *device.Device
+	conf          *upstream.DeviceConfig
+	resolveConfig *upstream.ResolveConfig
+	systemDNS     bool
+	dns           *dnsCache
+}
+
+func (t *tunnel) hasIPv4() bool {
+	if t == nil {
+		return false
+	}
+	return tunnelHasIPv4(t.conf)
+}
+
+func (t *tunnel) hasIPv6() bool {
+	if t == nil {
+		return false
+	}
+	return tunnelHasIPv6(t.conf)
+}
+
+func (t *tunnel) preferIPv6() bool {
+	return t != nil && t.resolveConfig != nil && t.resolveConfig.ResolveStrategy == "ipv6"
+}
+
+func (t *tunnel) close() {
+	if t != nil && t.dev != nil {
+		t.dev.Close()
+	}
+}
 
 const defaultPersistentKeepalive = 25
 
@@ -49,11 +93,11 @@ type Runner struct {
 	forwardChanges *connection.Signal
 
 	parseConfig    func(profile.Profile) (*upstream.Configuration, error)
-	startWireguard func(*upstream.Configuration, int) (*upstream.VirtualTun, error)
-	serveSocks5    func(context.Context, profile.Profile, *upstream.Socks5Config, *upstream.VirtualTun, net.Listener) error
+	startWireguard func(*upstream.Configuration, int) (*tunnel, error)
+	serveSocks5    func(context.Context, profile.Profile, *upstream.Socks5Config, *tunnel, net.Listener) error
 	listen         func(network, address string) (net.Listener, error)
-	dialTun        func(context.Context, *upstream.VirtualTun, string, string) (net.Conn, error)
-	resolveTun     func(context.Context, *upstream.VirtualTun, string) (netip.Addr, error)
+	dialTun        func(context.Context, *tunnel, string, string) (net.Conn, error)
+	resolveTun     func(context.Context, *tunnel, string) (netip.Addr, time.Duration, error)
 
 	timeouts socksconn.Timeouts
 
@@ -69,7 +113,7 @@ type process struct {
 	doneOnce sync.Once
 	closed   bool
 	listener net.Listener
-	tun      *upstream.VirtualTun
+	tun      *tunnel
 	forwards *localforward.Set
 }
 
@@ -79,22 +123,162 @@ func NewRunner() *Runner {
 		forwardChanges: connection.NewSignal(),
 		procs:          map[string]*process{},
 		parseConfig:    parseProfileConfig,
-		startWireguard: upstream.StartWireguard,
+		startWireguard: startWireguardTunnel,
 		listen:         net.Listen,
-		dialTun: func(ctx context.Context, tun *upstream.VirtualTun, network, addr string) (net.Conn, error) {
-			return tun.Tnet.DialContext(ctx, network, addr)
-		},
-		resolveTun: func(ctx context.Context, tun *upstream.VirtualTun, name string) (netip.Addr, error) {
-			addr, err := tun.ResolveAddrWithContext(ctx, name)
-			if err != nil {
-				return netip.Addr{}, err
+		dialTun: func(ctx context.Context, tun *tunnel, network, addr string) (net.Conn, error) {
+			if tun == nil {
+				return nil, errTunnelUnavailable
 			}
-			return *addr, nil
+			return dialTunnelAddr(ctx, tun.net, network, addr)
 		},
-		timeouts: socksconn.Timeouts{}.WithDefaults(),
+		resolveTun: resolveTunnelHost,
+		timeouts:   socksconn.Timeouts{}.WithDefaults(),
 	}
 	r.serveSocks5 = r.runSocks5
 	return r
+}
+
+func createTunnelDevice(localAddresses, dnsServers []netip.Addr, mtu int) (tun.Device, tunnelNet, error) {
+	return createFastNetTUN(localAddresses, dnsServers, mtu)
+}
+
+func startWireguardTunnel(conf *upstream.Configuration, logLevel int) (*tunnel, error) {
+	deviceConf := conf.Device
+	setting, err := upstream.CreateIPCRequest(deviceConf)
+	if err != nil {
+		return nil, err
+	}
+
+	tunDev, tnet, err := createTunnelDevice(setting.DeviceAddr, setting.DNS, setting.MTU)
+	if err != nil {
+		return nil, err
+	}
+
+	dev := device.NewDevice(tunDev, newFastBind(), device.NewLogger(logLevel, ""))
+	err = dev.IpcSet(setting.IpcRequest)
+	if err != nil {
+		dev.Close()
+		return nil, err
+	}
+
+	err = dev.Up()
+	if err != nil {
+		dev.Close()
+		return nil, err
+	}
+
+	prewarmPeers(dev, deviceConf.Peers)
+
+	resolveConf := &upstream.ResolveConfig{ResolveStrategy: "auto"}
+	if conf.Resolve != nil && conf.Resolve.ResolveStrategy != "" {
+		resolveConf.ResolveStrategy = conf.Resolve.ResolveStrategy
+	}
+	if resolveConf.ResolveStrategy == "auto" {
+		hasV4 := false
+		hasV6 := false
+		for _, addr := range setting.DeviceAddr {
+			if addr.Is4() {
+				hasV4 = true
+			}
+			if addr.Is6() && !addr.Is4In6() {
+				hasV6 = true
+			}
+		}
+		if hasV4 && !hasV6 {
+			resolveConf.ResolveStrategy = "ipv4"
+		} else {
+			resolveConf.ResolveStrategy = "ipv6"
+		}
+	}
+
+	return &tunnel{
+		net:           tnet,
+		dev:           dev,
+		conf:          deviceConf,
+		resolveConfig: resolveConf,
+		systemDNS:     len(setting.DNS) == 0,
+	}, nil
+}
+
+func prewarmPeers(dev *device.Device, peers []upstream.PeerConfig) {
+	for _, pc := range peers {
+		if pc.Endpoint == nil || pc.KeepAlive > 0 {
+			continue
+		}
+		var pk device.NoisePublicKey
+		if pk.FromHex(pc.PublicKey) != nil {
+			continue
+		}
+		if peer := dev.LookupPeer(pk); peer != nil {
+			_ = peer.SendHandshakeInitiation(false)
+		}
+	}
+}
+
+func dialAddrPort(ctx context.Context, tnet tunnelNet, network string, addr netip.AddrPort) (net.Conn, error) {
+	if tnet == nil {
+		return nil, errTunnelUnavailable
+	}
+	err := ctx.Err()
+	if err != nil {
+		return nil, err
+	}
+	if addr.Addr().Is4In6() {
+		addr = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
+	}
+	switch network {
+	case "tcp", "tcp4", "tcp6":
+		if (network == "tcp4" && !addr.Addr().Is4()) || (network == "tcp6" && !addr.Addr().Is6()) {
+			return nil, &net.OpError{Op: "dial", Net: network, Err: errAddressFamilyMismatch}
+		}
+		c, err := tnet.DialContextTCPAddrPort(ctx, addr)
+		if err != nil {
+			return nil, err
+		}
+		return c, nil
+	case "udp", "udp4", "udp6":
+		if (network == "udp4" && !addr.Addr().Is4()) || (network == "udp6" && !addr.Addr().Is6()) {
+			return nil, &net.OpError{Op: "dial", Net: network, Err: errAddressFamilyMismatch}
+		}
+		c, err := tnet.DialUDPAddrPort(netip.AddrPort{}, addr)
+		if err != nil {
+			return nil, err
+		}
+		return c, nil
+	default:
+		return tnet.DialContext(ctx, network, addr.String())
+	}
+}
+
+func dialTunnelAddr(ctx context.Context, tnet tunnelNet, network, address string) (net.Conn, error) {
+	if tnet == nil {
+		return nil, errTunnelUnavailable
+	}
+	ap, err := netip.ParseAddrPort(address)
+	if err == nil {
+		return dialAddrPort(ctx, tnet, network, ap)
+	}
+	return tnet.DialContext(ctx, network, address)
+}
+
+func resolveTunnelHost(ctx context.Context, tun *tunnel, name string) (netip.Addr, time.Duration, error) {
+	prefer6 := tun.preferIPv6()
+	if tun == nil || tun.systemDNS {
+		return lookupSystemDNS(ctx, name, prefer6)
+	}
+	var servers []netip.Addr
+	if tun.conf != nil {
+		servers = tun.conf.DNS
+	}
+	ipv6Usable := tun.hasIPv6()
+	ipv4Usable := tun.hasIPv4() || !ipv6Usable
+	return lookupTunnelStrategy(ctx, tun.net, servers, name, ipv4Usable, ipv6Usable, prefer6)
+}
+
+func (r *Runner) newTunnelDNSCache(ctx context.Context, tun *tunnel, timeout time.Duration) *dnsCache {
+	return newDNSCache(ctx, timeout, func(resolveCtx context.Context, name string) (netip.Addr, time.Duration, error) {
+		return r.resolveTun(resolveCtx, tun, name)
+	})
 }
 
 func (r *Runner) Events() <-chan Event {
@@ -191,6 +375,9 @@ func (r *Runner) Start(ctx context.Context, p profile.Profile) error {
 	if !proc.commitStart() {
 		return context.Canceled
 	}
+	if tun != nil {
+		tun.dns = r.newTunnelDNSCache(procCtx, tun, r.timeouts.WithDefaults().Dial)
+	}
 	proc.startLocalForwards(procCtx, tun, r.timeouts, p.LocalForwards, func() {
 		r.forwardChanges.Mark(p.ID)
 	})
@@ -260,7 +447,7 @@ func (r *Runner) processes() []*process {
 	return procs
 }
 
-func (r *Runner) runSocks5(ctx context.Context, p profile.Profile, config *upstream.Socks5Config, tun *upstream.VirtualTun, listener net.Listener) error {
+func (r *Runner) runSocks5(ctx context.Context, p profile.Profile, config *upstream.Socks5Config, tun *tunnel, listener net.Listener) error {
 	authMethods := []socks5.Authenticator{socks5.NoAuthAuthenticator{}}
 	if config.Username != "" {
 		authMethods = []socks5.Authenticator{
@@ -299,14 +486,27 @@ func (r *Runner) runSocks5(ctx context.Context, p profile.Profile, config *upstr
 		return socksconn.WrapTCP(conn, timeouts.TCPIdle, timeouts.Drain), nil
 	}
 
+	connectHandle := socksconn.ConnectHandler(ctx, func(reqCtx context.Context, addr string, _ *socks5.Request) (net.Conn, error) {
+		return dialFn(reqCtx, "tcp", addr)
+	}, timeouts)
+
 	assocHandle := socksconn.AssociateHandler(ctx, dialFn, func(err error) {
 		if err != nil {
 			r.emit(EventLog, p, err.Error())
 		}
 	})
 
+	var cache *dnsCache
+	if tun != nil {
+		cache = tun.dns
+	}
+	if cache == nil {
+		cache = r.newTunnelDNSCache(ctx, tun, timeouts.Dial)
+	}
+
 	server := socks5.NewServer(
 		socks5.WithDial(dialFn),
+		socks5.WithConnectHandle(connectHandle),
 		socks5.WithAssociateHandle(func(reqCtx context.Context, writer io.Writer, request *socks5.Request) error {
 			if resolveCancel, ok := reqCtx.Value(resolveCancelKey{}).(context.CancelFunc); ok {
 				resolveCancel()
@@ -330,10 +530,7 @@ func (r *Runner) runSocks5(ctx context.Context, p profile.Profile, config *upstr
 		socks5.WithResolver(boundedResolver{
 			parentCtx: ctx,
 			timeout:   timeouts.Dial,
-			cache: newDNSCache(ctx, timeouts.Dial, func(resolveCtx context.Context, name string) (netip.Addr, time.Duration, error) {
-				addr, err := r.resolveTun(resolveCtx, tun, name)
-				return addr, dnsDefaultTTL, err
-			}),
+			cache:     cache,
 		}),
 		socks5.WithAuthMethods(authMethods),
 		socks5.WithBufferPool(sharedSocksBufferPool),
@@ -395,7 +592,7 @@ func (r *Runner) removeProcess(profileID string, proc *process) {
 	if forwards != nil {
 		forwards.Close()
 	}
-	closeTun(tun)
+	tun.close()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.procs[profileID] == proc {
@@ -429,7 +626,7 @@ func (p *process) setListener(listener net.Listener) {
 	}
 }
 
-func (p *process) setTun(tun *upstream.VirtualTun) bool {
+func (p *process) setTun(tun *tunnel) bool {
 	p.mu.Lock()
 	closed := p.closed
 	if !closed {
@@ -437,7 +634,7 @@ func (p *process) setTun(tun *upstream.VirtualTun) bool {
 	}
 	p.mu.Unlock()
 	if closed {
-		closeTun(tun)
+		tun.close()
 		return false
 	}
 	return true
@@ -463,12 +660,6 @@ func (p *process) close() {
 	cancel()
 	if listener != nil {
 		_ = listener.Close()
-	}
-}
-
-func closeTun(tun *upstream.VirtualTun) {
-	if tun != nil && tun.Dev != nil {
-		tun.Dev.Close()
 	}
 }
 

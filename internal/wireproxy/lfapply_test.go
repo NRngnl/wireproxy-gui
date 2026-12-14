@@ -12,7 +12,7 @@ import (
 )
 
 func TestNamedTargetWithoutDNSFailsBeforeDialing(t *testing.T) {
-	dialer := tunDialer(t.Context(), &upstream.VirtualTun{SystemDNS: true}, time.Second)
+	dialer := tunDialer(t.Context(), &tunnel{systemDNS: true}, time.Second)
 	_, err := dialer.TCP(t.Context(), "remote-pc:22")
 	if !errors.Is(err, errNamedTargetNeedsDNS) {
 		t.Fatalf("err = %v", err)
@@ -36,7 +36,7 @@ func TestNamedTargetLookupStopsOnCancel(t *testing.T) {
 			}
 		}
 	}()
-	tun := &upstream.VirtualTun{Tnet: tnet, Conf: &upstream.DeviceConfig{DNS: []netip.Addr{dns}}}
+	tun := &tunnel{net: tnet, conf: &upstream.DeviceConfig{DNS: []netip.Addr{dns}}}
 	ctx, cancel := context.WithCancel(t.Context())
 	time.AfterFunc(50*time.Millisecond, cancel)
 	start := time.Now()
