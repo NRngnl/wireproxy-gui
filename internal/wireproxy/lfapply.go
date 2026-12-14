@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"time"
 
 	"github.com/NRngnl/wireproxy-gui/internal/connection"
 	"github.com/NRngnl/wireproxy-gui/internal/localforward"
@@ -16,7 +17,14 @@ import (
 
 var errNamedTargetNeedsDNS = errors.New("local forward target is a name but the WireGuard config has no DNS; set DNS in the WireGuard config or use an IP")
 
-func tunDialer(tun *upstream.VirtualTun) localforward.Dialer {
+func tunDialer(ctx context.Context, tun *upstream.VirtualTun, timeout time.Duration) localforward.Dialer {
+	var cache *dnsCache
+	if !tun.SystemDNS {
+		ipv6Usable := tunnelHasIPv6(tun.Conf)
+		cache = newDNSCache(ctx, timeout, func(lookupCtx context.Context, host string) (netip.Addr, time.Duration, error) {
+			return lookupTunnel(lookupCtx, tun.Tnet, tun.Conf.DNS, host, ipv6Usable)
+		})
+	}
 	dial := func(network string) func(context.Context, string) (net.Conn, error) {
 		return func(ctx context.Context, addr string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(addr)
@@ -25,10 +33,10 @@ func tunDialer(tun *upstream.VirtualTun) localforward.Dialer {
 			}
 			_, parseErr := netip.ParseAddr(host)
 			if parseErr != nil {
-				if tun.SystemDNS {
+				if cache == nil {
 					return nil, errNamedTargetNeedsDNS
 				}
-				ip, err := lookupTunnel(ctx, tun.Tnet, tun.Conf.DNS, host)
+				ip, err := cache.lookup(ctx, host)
 				if err != nil {
 					return nil, err
 				}
@@ -40,8 +48,20 @@ func tunDialer(tun *upstream.VirtualTun) localforward.Dialer {
 	return localforward.Dialer{TCP: dial("tcp"), UDP: dial("udp")}
 }
 
+func tunnelHasIPv6(conf *upstream.DeviceConfig) bool {
+	if conf == nil {
+		return false
+	}
+	for _, addr := range conf.Endpoint {
+		if addr.Is6() && !addr.Is4In6() {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *process) startLocalForwards(ctx context.Context, tun *upstream.VirtualTun, timeouts socksconn.Timeouts, rules []profile.LocalForward, changed func()) {
-	set := localforward.New(ctx, tunDialer(tun), timeouts, changed)
+	set := localforward.New(ctx, tunDialer(ctx, tun, timeouts.WithDefaults().Dial), timeouts, changed)
 	p.mu.Lock()
 	closed := p.closed
 	if !closed {

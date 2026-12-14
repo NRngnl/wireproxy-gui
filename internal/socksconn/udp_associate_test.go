@@ -15,6 +15,10 @@ import (
 	"time"
 
 	socks5 "github.com/things-go/go-socks5"
+	"github.com/things-go/go-socks5/statute"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
 )
 
 var (
@@ -945,4 +949,174 @@ func (c *backendTimeoutConn) Read(b []byte) (int, error) {
 		return 0, &net.OpError{Op: "read", Net: "udp", Err: backendTimeoutError{}}
 	}
 	return n, err
+}
+
+func TestAssociateHandlerSlowDialDoesNotStallOtherFlows(t *testing.T) {
+	h := newUDPAssocHarness(t, nil, defaultUDPErrorInterval)
+	releaseDialA := make(chan struct{})
+	dialAStarted := make(chan struct{})
+
+	h.setDialA(func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+		close(dialAStarted)
+		select {
+		case <-releaseDialA:
+		case <-dialCtx.Done():
+			return nil, dialCtx.Err()
+		}
+		return (&net.Dialer{}).DialContext(dialCtx, network, addr)
+	})
+
+	h.sendTo(t, h.addrA, "a1")
+	select {
+	case <-dialAStarted:
+	case <-time.After(time.Second):
+		t.Fatal("dialA did not start")
+	}
+	h.sendTo(t, h.addrA, "a2")
+	h.sendTo(t, h.addrA, "a3")
+
+	h.sendTo(t, h.addrB, "fast-b")
+	srcB := h.expectTargetRecv(t, h.targetB, "fast-b")
+	_, err := h.targetB.WriteToUDP([]byte("reply-b"), srcB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.expectClientReply(t, "reply-b")
+
+	close(releaseDialA)
+	h.expectTargetRecv(t, h.targetA, "a1")
+	h.expectTargetRecv(t, h.targetA, "a2")
+	h.expectTargetRecv(t, h.targetA, "a3")
+	h.assertNoMoreErrors(t, 40*time.Millisecond)
+}
+
+func TestAssociateHandlerGvisorTargetEchoAndIdleExpiry(t *testing.T) {
+	s, addr := newGvisorStack(t)
+	const dstPort uint16 = 25000
+	dstConn, err := gonet.DialUDP(s, &tcpip.FullAddress{NIC: 1, Addr: addr, Port: dstPort}, nil, header.IPv4ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dstConn.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	var dials atomic.Int32
+	errCh := make(chan error, 8)
+	dialFn := func(_ context.Context, _, _ string) (net.Conn, error) {
+		dials.Add(1)
+		raw, dErr := gonet.DialUDP(s, nil, &tcpip.FullAddress{NIC: 1, Addr: addr, Port: dstPort}, header.IPv4ProtocolNumber)
+		if dErr != nil {
+			return nil, dErr
+		}
+		return WrapUDP(raw, 50*time.Millisecond), nil
+	}
+
+	handle := AssociateHandler(ctx, dialFn, func(e error) {
+		if e != nil {
+			errCh <- e
+		}
+	})
+	ctrlReader, ctrlWriter := io.Pipe()
+	replies := make(chanWriter, 4)
+	done := make(chan struct{})
+	go func() {
+		_ = handle(ctx, replies, &socks5.Request{
+			LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)},
+			DestAddr:  &statute.AddrSpec{IP: net.IPv4zero, AddrType: statute.ATYPIPv4},
+			Reader:    ctrlReader,
+		})
+		close(done)
+	}()
+	reply := <-replies
+	bindPort := int(reply[8])<<8 | int(reply[9])
+	client, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: bindPort})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	pkt := []byte{0, 0, 0, statute.ATYPIPv4, 10, 0, 0, 1, byte(dstPort >> 8), byte(dstPort & 0xff)}
+	sendAndEcho := func(payload string) {
+		t.Helper()
+		_, wErr := client.Write(append(append([]byte(nil), pkt...), payload...))
+		if wErr != nil {
+			t.Fatal(wErr)
+		}
+		buf := make([]byte, 128)
+		_ = dstConn.SetReadDeadline(time.Now().Add(time.Second))
+		rn, src, rErr := dstConn.ReadFrom(buf)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		if string(buf[:rn]) != payload {
+			t.Fatalf("dst got %q, want %q", buf[:rn], payload)
+		}
+		_, wErr = dstConn.WriteTo([]byte("echo:"+payload), src)
+		if wErr != nil {
+			t.Fatal(wErr)
+		}
+		_ = client.SetReadDeadline(time.Now().Add(time.Second))
+		rn, rErr = client.Read(buf)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		if string(buf[10:rn]) != "echo:"+payload {
+			t.Fatalf("client got %q, want %q", buf[10:rn], "echo:"+payload)
+		}
+	}
+
+	sendAndEcho("first")
+	time.Sleep(110 * time.Millisecond)
+	sendAndEcho("second")
+	if got := dials.Load(); got != 2 {
+		t.Fatalf("dials = %d, want 2 after idle expiry", got)
+	}
+
+	_ = ctrlWriter.Close()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("handler did not exit")
+	}
+	select {
+	case e := <-errCh:
+		t.Fatalf("unexpected error reported: %v", e)
+	default:
+	}
+}
+
+func TestParseSOCKS5UDP(t *testing.T) {
+	v4 := []byte{0x12, 0x34, 0x00, statute.ATYPIPv4, 127, 0, 0, 1, 0x00, 0x35, 'h', 'i'}
+	ap, fqdn, port, hdr, data, ok := parseSOCKS5UDP(v4)
+	if !ok || ap.String() != "127.0.0.1:53" || fqdn != "" || port != 0 || len(hdr) != 10 || string(data) != "hi" {
+		t.Fatalf("v4 parse = (%v, %q, %d, %d, %q, %v)", ap, fqdn, port, len(hdr), data, ok)
+	}
+	cp := copySOCKS5UDPHeader(hdr)
+	if cp[0] != 0 || cp[1] != 0 {
+		t.Fatalf("header RSV not zeroed: %x", cp[:2])
+	}
+
+	v6 := append([]byte{0, 0, 0, statute.ATYPIPv6}, net.IPv6loopback...)
+	v6 = append(v6, 0x01, 0xbb, 'o', 'k')
+	ap, fqdn, port, hdr, data, ok = parseSOCKS5UDP(v6)
+	if !ok || ap.String() != "[::1]:443" || fqdn != "" || port != 0 || len(hdr) != 22 || string(data) != "ok" {
+		t.Fatalf("v6 parse = (%v, %q, %d, %d, %q, %v)", ap, fqdn, port, len(hdr), data, ok)
+	}
+
+	dom := []byte{0, 0, 0, statute.ATYPDomain, 11, 'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 'c', 'o', 'm', 0x00, 0x50, 'x'}
+	ap, fqdn, port, hdr, data, ok = parseSOCKS5UDP(dom)
+	if !ok || ap.IsValid() || fqdn != "example.com" || port != 80 || len(hdr) != 18 || string(data) != "x" {
+		t.Fatalf("domain parse = (%v, %q, %d, %d, %q, %v)", ap, fqdn, port, len(hdr), data, ok)
+	}
+	if key := (udpAssocKey{dstFQDN: fqdn, dstPort: port}); key.dstAddrString() != "example.com:80" {
+		t.Fatalf("dstAddrString = %q, want example.com:80", key.dstAddrString())
+	}
+
+	for _, bad := range [][]byte{{}, {0, 0, 0, 1}, {0, 0, 0, 1, 1, 2, 3}, {0, 0, 0, 4, 1, 2}, {0, 0, 0, 3, 5, 'a'}, {0, 0, 0, 9, 1, 2, 3, 4, 5}} {
+		if _, _, _, _, _, ok = parseSOCKS5UDP(bad); ok {
+			t.Fatalf("expected invalid parse for %x", bad)
+		}
+	}
 }

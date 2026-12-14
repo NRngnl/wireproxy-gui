@@ -17,6 +17,9 @@ import (
 // NOTE: Tailscale's magicsock.sessionActiveTimeout is 45s; add a 1s margin so Status observes Active=false once traffic stops.
 const peerActiveExpiry = 46 * time.Second
 
+// NOTE: Every refresh takes LocalBackend's lock and clones the netmap, so refreshes are spaced at least this far apart.
+const peerRefreshMinGap = 200 * time.Millisecond
+
 type peerWatcher interface {
 	WatchPeers(ctx context.Context, initial func(*ipnstate.Status), changed func()) error
 }
@@ -26,6 +29,7 @@ type peerView struct {
 	client     localClient
 	watcher    peerWatcher
 	status     atomic.Pointer[ipnstate.Status]
+	index      atomic.Pointer[peerIndex]
 	ready      chan struct{}
 	readyOne   sync.Once
 	refresh    chan struct{}
@@ -34,6 +38,7 @@ type peerView struct {
 	onPaths    func()
 	now        func() time.Time
 	expiryWait time.Duration
+	refreshGap time.Duration
 	mu         sync.Mutex
 	paths      map[key.NodePublic]connection.PeerPath
 	expiry     *time.Timer
@@ -48,6 +53,7 @@ func newPeerView(ctx context.Context, node tsNode, client localClient, onPaths f
 		refresh:    make(chan struct{}, 1),
 		now:        time.Now,
 		expiryWait: peerActiveExpiry,
+		refreshGap: peerRefreshMinGap,
 	}
 	v.watcher, _ = node.(peerWatcher)
 	v.wg.Go(v.refresher)
@@ -66,6 +72,7 @@ func (v *peerView) startWatch() {
 }
 
 func (v *peerView) publish(status *ipnstate.Status) {
+	v.index.Store(newPeerIndex(status))
 	v.status.Store(status)
 	v.readyOne.Do(func() { close(v.ready) })
 	paths := peerPaths(status)
@@ -122,16 +129,24 @@ func (v *peerView) kick() {
 
 func (v *peerView) refresher() {
 	defer v.stopExpiry()
+	gap := time.NewTimer(0)
+	defer gap.Stop()
 	for {
 		select {
 		case <-v.ctx.Done():
 			return
-		case <-v.refresh:
-			status, err := v.client.Status(v.ctx)
-			if err == nil {
-				v.publish(status)
-			}
+		case <-gap.C:
 		}
+		select {
+		case <-v.ctx.Done():
+			return
+		case <-v.refresh:
+		}
+		status, err := v.client.Status(v.ctx)
+		if err == nil {
+			v.publish(status)
+		}
+		gap.Reset(v.refreshGap)
 	}
 }
 
@@ -139,27 +154,40 @@ func (v *peerView) wait() {
 	v.wg.Wait()
 }
 
-func (v *peerView) get(ctx context.Context) (*ipnstate.Status, error) {
-	if !v.watching.Load() {
+func (v *peerView) get(ctx context.Context) (*peerIndex, error) {
+	if v.watching.Load() {
+		if idx := v.index.Load(); idx != nil {
+			return idx, nil
+		}
+	} else {
 		v.startWatch()
 		if !v.watching.Load() {
-			return v.client.Status(ctx)
+			status, err := v.client.Status(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return newPeerIndex(status), nil
 		}
 	}
 	select {
 	case <-v.ready:
-		return v.status.Load(), nil
+		return v.index.Load(), nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
 }
 
-func (v *peerView) resolve(ctx context.Context, host string) (netip.Addr, error) {
-	status, err := v.get(ctx)
+func (v *peerView) lookup(ctx context.Context, host string) (netip.Addr, *ipnstate.PeerStatus, error) {
+	idx, err := v.get(ctx)
 	if err != nil {
-		return netip.Addr{}, err
+		return netip.Addr{}, nil, err
 	}
-	return resolveTarget(status, host)
+	return idx.resolve(host)
+}
+
+func (v *peerView) resolve(ctx context.Context, host string) (netip.Addr, error) {
+	ip, _, err := v.lookup(ctx, host)
+	return ip, err
 }
 
 // WatchPeers reports the first status to initial and calls changed whenever the self node, the peer set, a

@@ -2,7 +2,6 @@ package tailscale
 
 import (
 	"context"
-	"sort"
 	"strings"
 
 	"github.com/NRngnl/wireproxy-gui/internal/localforward"
@@ -83,12 +82,12 @@ func (r *Runner) LocalForwardStates(profileID string) []localforward.State {
 		return states
 	}
 	peers.kick()
-	status := peers.status.Load()
-	if status == nil {
+	idx := peers.index.Load()
+	if idx == nil {
 		return states
 	}
 	for i := range states {
-		states[i].Path = targetPath(status, states[i].Target)
+		states[i].Path = idx.path(states[i].Target)
 	}
 	return states
 }
@@ -109,16 +108,11 @@ func (r *Runner) LocalForwardTargets(profileID string) []string {
 	}
 	ctx, cancel := context.WithTimeout(peers.ctx, r.timeouts.Dial)
 	defer cancel()
-	status, err := peers.get(ctx)
+	idx, err := peers.get(ctx)
 	if err != nil {
 		return nil
 	}
-	names := make([]string, 0, len(status.Peer))
-	for _, peer := range status.Peer {
-		if name := trimDNS(peer.DNSName); name != "" {
-			names = append(names, name)
-		}
-	}
-	sort.Strings(names)
+	names := make([]string, len(idx.names))
+	copy(names, idx.names)
 	return names
 }

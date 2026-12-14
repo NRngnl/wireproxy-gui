@@ -325,8 +325,14 @@ stop before process exit continues.
 SOCKS5 dial attempts are bounded by a 30-second timeout while honoring earlier
 cancellation. Active SOCKS5 TCP relays refresh a 5-minute idle read deadline on
 traffic in either direction and bound half-close drains to 60 seconds. SOCKS5
-UDP ASSOCIATE relays, Tailscale UDP port-forward sessions and UDP local-forward
-sessions time out after 60 seconds of inactivity.
+UDP ASSOCIATE relays (capped at 4,096 concurrent destination targets per
+association), Tailscale reverse port-forward rules (capped at 1,024 concurrent
+TCP connections or UDP sessions per rule), and UDP local-forward sessions time
+out after 60 seconds of inactivity. TCP relays enable `TCP_NODELAY`, gVisor
+QuickAck, and 30-second keepalives (keeping Tailscale direct UDP paths warm) and
+use readiness-gated pooled buffers so idle connections hold minimal memory.
+WireGuard tunnel DNS lookups use a per-profile bounded TTL cache (up to 1,024
+entries, clamped between 5 seconds and 5 minutes) with in-flight deduplication.
 
 ## Security Notes
 

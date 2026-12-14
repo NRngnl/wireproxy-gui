@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/NRngnl/wireproxy-gui/internal/connection"
@@ -43,6 +44,7 @@ type entry struct {
 	status  Status
 	err     string
 	dialErr string
+	hasErr  atomic.Bool
 	cancel  context.CancelFunc
 	closer  func()
 	unwatch func() bool
@@ -227,9 +229,13 @@ func (s *Set) fail(ctx context.Context, e *entry, err error) {
 }
 
 func (s *Set) dialSucceeded(e *entry) {
+	if !e.hasErr.Load() {
+		return
+	}
 	s.mu.Lock()
 	changed := e.dialErr != ""
 	e.dialErr = ""
+	e.hasErr.Store(false)
 	s.mu.Unlock()
 	if changed {
 		s.changed()
@@ -238,8 +244,10 @@ func (s *Set) dialSucceeded(e *entry) {
 
 func (s *Set) dialFailed(e *entry, err error) {
 	s.mu.Lock()
-	changed := e.dialErr != err.Error()
-	e.dialErr = err.Error()
+	msg := err.Error()
+	changed := e.dialErr != msg
+	e.dialErr = msg
+	e.hasErr.Store(true)
 	s.mu.Unlock()
 	if changed {
 		s.changed()
