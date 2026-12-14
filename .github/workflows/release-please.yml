@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
 
+concurrency:
+  group: release-please
+  cancel-in-progress: false
+
 permissions:
   contents: write
   pull-requests: write
@@ -11,7 +15,9 @@ permissions:
 jobs:
   release-pr:
     name: Update release PR
-    runs-on: ubuntu-24.04
+    if: "!startsWith(github.event.head_commit.message, 'chore(main): release')"
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
     steps:
       - uses: googleapis/release-please-action@v5
         with:
@@ -22,7 +28,8 @@ jobs:
   publish:
     name: Publish release
     if: "startsWith(github.event.head_commit.message, 'chore(main): release')"
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
     environment: release
     steps:
       - uses: googleapis/release-please-action@v5

@@ -7,10 +7,18 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - "CHANGELOG.md"
+      - "VERSION"
+      - ".release-please-manifest.json"
+      - "README.md"
+      - "SECURITY.md"
+      - "AGENTS.md"
+      - "LICENSE"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -18,7 +26,8 @@ permissions:
 jobs:
   test:
     name: CI Test
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -33,6 +42,21 @@ jobs:
       - name: Test
         run: go test -race -tags=ci -count=1 ./...
 
+  build:
+    name: Cross-platform build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          check-latest: true
+          cache-dependency-path: go.sum
+
       - name: Cross-platform pure-Go build check
         run: |
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...
@@ -42,7 +66,8 @@ jobs:
 
   lint:
     name: Lint
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
