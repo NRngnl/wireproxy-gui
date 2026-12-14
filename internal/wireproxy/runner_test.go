@@ -249,9 +249,9 @@ func TestStopCancelsRunningProfile(t *testing.T) {
 func TestStopCancelsProfileDuringStartup(t *testing.T) {
 	blockStart := make(chan struct{})
 	runner := newTestRunner()
-	runner.startWireguard = func(_ *upstream.Configuration, _ int) (*upstream.VirtualTun, error) {
+	runner.startWireguard = func(_ *upstream.Configuration, _ int) (*tunnel, error) {
 		<-blockStart
-		return &upstream.VirtualTun{}, nil
+		return &tunnel{}, nil
 	}
 	p := profile.New("slow", sampleConfig(t), 18083)
 
@@ -291,11 +291,11 @@ func TestStopCancelsProfileDuringStartup(t *testing.T) {
 func TestStopAfterWireGuardStartBeforeStartedDoesNotEmitStarted(t *testing.T) {
 	runner := newTestRunner()
 	p := profile.New("race", sampleConfig(t), 18087)
-	runner.startWireguard = func(_ *upstream.Configuration, _ int) (*upstream.VirtualTun, error) {
+	runner.startWireguard = func(_ *upstream.Configuration, _ int) (*tunnel, error) {
 		if !runner.Stop(p.ID) {
 			t.Fatal("expected Stop to cancel reserved profile")
 		}
-		return &upstream.VirtualTun{}, nil
+		return &tunnel{}, nil
 	}
 
 	err := runner.Start(context.Background(), p)
@@ -311,7 +311,7 @@ func TestStopAfterWireGuardStartBeforeStartedDoesNotEmitStarted(t *testing.T) {
 func TestStopAllAndWaitWaitsForServeShutdown(t *testing.T) {
 	serveDone := make(chan struct{})
 	runner := newTestRunner()
-	runner.serveSocks5 = func(ctx context.Context, _ profile.Profile, _ *upstream.Socks5Config, _ *upstream.VirtualTun, listener net.Listener) error {
+	runner.serveSocks5 = func(ctx context.Context, _ profile.Profile, _ *upstream.Socks5Config, _ *tunnel, listener net.Listener) error {
 		<-ctx.Done()
 		_ = listener.Close()
 		close(serveDone)
@@ -341,7 +341,7 @@ func TestStopAllAndWaitWaitsForServeShutdown(t *testing.T) {
 func TestStopAllAndWaitReturnsContextError(t *testing.T) {
 	releaseServe := make(chan struct{})
 	runner := newTestRunner()
-	runner.serveSocks5 = func(ctx context.Context, _ profile.Profile, _ *upstream.Socks5Config, _ *upstream.VirtualTun, listener net.Listener) error {
+	runner.serveSocks5 = func(ctx context.Context, _ profile.Profile, _ *upstream.Socks5Config, _ *tunnel, listener net.Listener) error {
 		<-ctx.Done()
 		_ = listener.Close()
 		<-releaseServe
@@ -370,7 +370,7 @@ func TestStopAllAndWaitReturnsContextError(t *testing.T) {
 
 func TestServeErrorEmitsErrorEvent(t *testing.T) {
 	runner := newTestRunner()
-	runner.serveSocks5 = func(context.Context, profile.Profile, *upstream.Socks5Config, *upstream.VirtualTun, net.Listener) error {
+	runner.serveSocks5 = func(context.Context, profile.Profile, *upstream.Socks5Config, *tunnel, net.Listener) error {
 		return errServeFailed
 	}
 	p := profile.New("demo", sampleConfig(t), 18084)
@@ -405,10 +405,10 @@ func newTestRunner() *Runner {
 	runner.listen = func(_, _ string) (net.Listener, error) {
 		return newFakeListener(), nil
 	}
-	runner.startWireguard = func(_ *upstream.Configuration, _ int) (*upstream.VirtualTun, error) {
-		return &upstream.VirtualTun{}, nil
+	runner.startWireguard = func(_ *upstream.Configuration, _ int) (*tunnel, error) {
+		return &tunnel{}, nil
 	}
-	runner.serveSocks5 = func(ctx context.Context, _ profile.Profile, _ *upstream.Socks5Config, _ *upstream.VirtualTun, listener net.Listener) error {
+	runner.serveSocks5 = func(ctx context.Context, _ profile.Profile, _ *upstream.Socks5Config, _ *tunnel, listener net.Listener) error {
 		<-ctx.Done()
 		_ = listener.Close()
 		return ctx.Err()
@@ -474,7 +474,7 @@ func TestRunSocks5HalfCloseAndIdleBehavior(t *testing.T) {
 			UDPIdle: time.Second,
 		}
 		var dialer net.Dialer
-		runner.dialTun = func(dialCtx context.Context, _ *upstream.VirtualTun, network, addr string) (net.Conn, error) {
+		runner.dialTun = func(dialCtx context.Context, _ *tunnel, network, addr string) (net.Conn, error) {
 			return dialer.DialContext(dialCtx, network, addr)
 		}
 
@@ -540,7 +540,7 @@ func TestRunSocks5HalfCloseAndIdleBehavior(t *testing.T) {
 			UDPIdle: time.Second,
 		}
 		var dialer net.Dialer
-		runner.dialTun = func(dialCtx context.Context, _ *upstream.VirtualTun, network, addr string) (net.Conn, error) {
+		runner.dialTun = func(dialCtx context.Context, _ *tunnel, network, addr string) (net.Conn, error) {
 			return dialer.DialContext(dialCtx, network, addr)
 		}
 
@@ -608,7 +608,7 @@ func TestRunSocks5UDPAssociateIdleAndRedial(t *testing.T) {
 		Drain:   time.Second,
 		UDPIdle: 60 * time.Millisecond,
 	}
-	runner.dialTun = func(dialCtx context.Context, _ *upstream.VirtualTun, network, addr string) (net.Conn, error) {
+	runner.dialTun = func(dialCtx context.Context, _ *tunnel, network, addr string) (net.Conn, error) {
 		dials.Add(1)
 		c, dialErr := dialer.DialContext(dialCtx, network, addr)
 		if dialErr != nil {
@@ -694,7 +694,7 @@ func TestRunSocks5DialTimeoutAndCancellation(t *testing.T) {
 			Drain:   time.Second,
 			UDPIdle: time.Second,
 		}
-		runner.dialTun = func(dialCtx context.Context, _ *upstream.VirtualTun, _, _ string) (net.Conn, error) {
+		runner.dialTun = func(dialCtx context.Context, _ *tunnel, _, _ string) (net.Conn, error) {
 			<-dialCtx.Done()
 			dialResult <- dialCtx.Err()
 			return nil, dialCtx.Err()
@@ -763,7 +763,7 @@ func TestRunSocks5DialTimeoutAndCancellation(t *testing.T) {
 			Drain:   time.Second,
 			UDPIdle: time.Second,
 		}
-		runner.dialTun = func(dialCtx context.Context, _ *upstream.VirtualTun, _, _ string) (net.Conn, error) {
+		runner.dialTun = func(dialCtx context.Context, _ *tunnel, _, _ string) (net.Conn, error) {
 			close(dialStarted)
 			<-dialCtx.Done()
 			dialResult <- dialCtx.Err()
@@ -835,17 +835,17 @@ func TestRunSocks5DialTimeoutAndCancellation(t *testing.T) {
 			Drain:   time.Second,
 			UDPIdle: time.Second,
 		}
-		runner.resolveTun = func(resolveCtx context.Context, _ *upstream.VirtualTun, _ string) (netip.Addr, error) {
+		runner.resolveTun = func(resolveCtx context.Context, _ *tunnel, _ string) (netip.Addr, time.Duration, error) {
 			timer := time.NewTimer(resolveDelay)
 			defer timer.Stop()
 			select {
 			case <-timer.C:
-				return netip.MustParseAddr("127.0.0.1"), nil
+				return netip.MustParseAddr("127.0.0.1"), dnsDefaultTTL, nil
 			case <-resolveCtx.Done():
-				return netip.Addr{}, resolveCtx.Err()
+				return netip.Addr{}, 0, resolveCtx.Err()
 			}
 		}
-		runner.dialTun = func(dialCtx context.Context, _ *upstream.VirtualTun, _, _ string) (net.Conn, error) {
+		runner.dialTun = func(dialCtx context.Context, _ *tunnel, _, _ string) (net.Conn, error) {
 			deadline, ok := dialCtx.Deadline()
 			if !ok {
 				t.Error("dialCtx missing deadline")
@@ -926,11 +926,11 @@ func TestRunSocks5DialTimeoutAndCancellation(t *testing.T) {
 			Drain:   time.Second,
 			UDPIdle: time.Second,
 		}
-		runner.resolveTun = func(resolveCtx context.Context, _ *upstream.VirtualTun, _ string) (netip.Addr, error) {
+		runner.resolveTun = func(resolveCtx context.Context, _ *tunnel, _ string) (netip.Addr, time.Duration, error) {
 			close(resolveStarted)
 			<-resolveCtx.Done()
 			resolveErrCh <- resolveCtx.Err()
-			return netip.Addr{}, resolveCtx.Err()
+			return netip.Addr{}, 0, resolveCtx.Err()
 		}
 
 		go func() {
@@ -999,7 +999,7 @@ func TestRunSocks5UDPAssociateLargePayloadsIsolationAndStopCleanup(t *testing.T)
 
 		var dialer net.Dialer
 		runner := NewRunner()
-		runner.dialTun = func(dialCtx context.Context, _ *upstream.VirtualTun, network, addr string) (net.Conn, error) {
+		runner.dialTun = func(dialCtx context.Context, _ *tunnel, network, addr string) (net.Conn, error) {
 			return dialer.DialContext(dialCtx, network, addr)
 		}
 		go func() {
@@ -1083,7 +1083,7 @@ func TestRunSocks5UDPAssociateLargePayloadsIsolationAndStopCleanup(t *testing.T)
 			Drain:   time.Second,
 			UDPIdle: 60 * time.Millisecond,
 		}
-		runner.dialTun = func(dialCtx context.Context, _ *upstream.VirtualTun, network, addr string) (net.Conn, error) {
+		runner.dialTun = func(dialCtx context.Context, _ *tunnel, network, addr string) (net.Conn, error) {
 			c, dialErr := dialer.DialContext(dialCtx, network, addr)
 			if dialErr != nil {
 				return nil, dialErr
@@ -1164,8 +1164,8 @@ func TestRunSocks5UDPAssociateLargePayloadsIsolationAndStopCleanup(t *testing.T)
 		runner.listen = func(_, _ string) (net.Listener, error) {
 			return realLn, nil
 		}
-		runner.startWireguard = func(_ *upstream.Configuration, _ int) (*upstream.VirtualTun, error) {
-			return &upstream.VirtualTun{}, nil
+		runner.startWireguard = func(_ *upstream.Configuration, _ int) (*tunnel, error) {
+			return &tunnel{}, nil
 		}
 		runner.serveSocks5 = runner.runSocks5
 
@@ -1347,10 +1347,10 @@ func TestStartSocks5UDPAssociateEmitsProfileTaggedEventLog(t *testing.T) {
 	runner.listen = func(_, _ string) (net.Listener, error) {
 		return realLn, nil
 	}
-	runner.startWireguard = func(_ *upstream.Configuration, _ int) (*upstream.VirtualTun, error) {
-		return &upstream.VirtualTun{}, nil
+	runner.startWireguard = func(_ *upstream.Configuration, _ int) (*tunnel, error) {
+		return &tunnel{}, nil
 	}
-	runner.dialTun = func(dialCtx context.Context, _ *upstream.VirtualTun, network, addr string) (net.Conn, error) {
+	runner.dialTun = func(dialCtx context.Context, _ *tunnel, network, addr string) (net.Conn, error) {
 		if addr == badAddr {
 			return nil, fmt.Errorf("%w: %w", syscall.ECONNREFUSED, errInjectedWGUDPSecret)
 		}

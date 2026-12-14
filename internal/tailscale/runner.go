@@ -951,17 +951,19 @@ func (r *Runner) runSocks5(ctx context.Context, p profile.Profile, node tsNode, 
 		}
 	})
 
+	connectHandle := socksconn.ConnectHandler(ctx, func(reqCtx context.Context, _ string, request *socks5.Request) (net.Conn, error) {
+		dialCtx, cancel := socksconn.DialContext(ctx, reqCtx, timeouts.Dial)
+		defer cancel()
+		conn, err := node.Dial(dialCtx, "tcp", request.RawDestAddr.String())
+		if err != nil {
+			return nil, err
+		}
+		return wrapSocksTCP(conn, timeouts), nil
+	}, timeouts)
+
 	server := socks5.NewServer(
 		socks5.WithResolver(noResolve{}),
-		socks5.WithDialAndRequest(func(reqCtx context.Context, network, _ string, request *socks5.Request) (net.Conn, error) {
-			dialCtx, cancel := socksconn.DialContext(ctx, reqCtx, timeouts.Dial)
-			defer cancel()
-			conn, err := node.Dial(dialCtx, network, request.RawDestAddr.String())
-			if err != nil {
-				return nil, err
-			}
-			return wrapSocksTCP(conn, timeouts), nil
-		}),
+		socks5.WithConnectHandle(connectHandle),
 		// NOTE: WithDial backs SOCKS5 UDP ASSOCIATE (go-socks5's handleAssociate reads
 		// only WithDial, never WithDialAndRequest).
 		socks5.WithDial(dialFn),

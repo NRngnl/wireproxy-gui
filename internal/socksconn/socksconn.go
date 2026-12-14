@@ -197,6 +197,24 @@ func (d *idleDeadline) nextReadWait() (time.Duration, bool) {
 	return time.Duration((last + d.timeoutNs) - d.elapsedNs()), true
 }
 
+func (d *idleDeadline) nextWriteWait(startNs int64) (time.Duration, bool) {
+	st := d.state.Load()
+	if st&idleFlagClosed != 0 {
+		return 0, true
+	}
+	if st&idleFlagHalfClosed != 0 {
+		dd := d.drainDeadlineNs.Load()
+		if dd == 0 {
+			return 0, false
+		}
+		return time.Duration(dd - d.elapsedNs()), true
+	}
+	if st&idleFlagDisabled != 0 {
+		return 0, false
+	}
+	return time.Duration((startNs + d.timeoutNs) - d.elapsedNs()), true
+}
+
 func (d *idleDeadline) beforeRead(conn net.Conn) error {
 	if d.state.Load() != 0 {
 		return nil
@@ -554,6 +572,27 @@ func wrapTCPConn(conn net.Conn, idleTimeout, drainTimeout time.Duration) *Conn {
 	}
 	c.idle.init(idleTimeout)
 	return c
+}
+
+func (c *Conn) matchesTimeouts(idleTimeout, drainTimeout time.Duration) bool {
+	if c.drainTimeout != drainTimeout {
+		return false
+	}
+	st := c.idle.state.Load()
+	if st&(idleFlagClosed|idleFlagHalfClosed) != 0 {
+		return false
+	}
+	if idleTimeout <= 0 {
+		return st&idleFlagDisabled != 0
+	}
+	return st&idleFlagDisabled == 0 && c.idle.timeoutNs == int64(idleTimeout)
+}
+
+func ensureTCPConn(conn net.Conn, idleTimeout, drainTimeout time.Duration) *Conn {
+	if existing, ok := conn.(*Conn); ok && existing.matchesTimeouts(idleTimeout, drainTimeout) {
+		return existing
+	}
+	return wrapTCPConn(conn, idleTimeout, drainTimeout)
 }
 
 // Unwrap returns the underlying net.Conn.

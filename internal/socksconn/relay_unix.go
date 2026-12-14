@@ -11,6 +11,7 @@ import (
 
 func copyFromOS(dst, src *Conn, rawConn syscall.RawConn) {
 	rw := newRelayWriter(dst)
+	defer rw.close()
 	var (
 		bufPtr  *[]byte
 		n       int

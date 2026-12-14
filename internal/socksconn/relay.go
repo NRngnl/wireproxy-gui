@@ -3,8 +3,11 @@ package socksconn
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"syscall"
 	"time"
@@ -14,9 +17,13 @@ import (
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
+const tcpRelayBufferSize = 64 * 1024
+
+var errGvisorTCPWrite = errors.New("gvisor tcp write")
+
 var tcpBufferPool = sync.Pool{
 	New: func() any {
-		buf := make([]byte, BufferSize)
+		buf := make([]byte, tcpRelayBufferSize)
 		return &buf
 	},
 }
@@ -24,10 +31,14 @@ var tcpBufferPool = sync.Pool{
 // RelayTCP copies bytes both ways between client and target with idle and drain bounds,
 // half-closing where supported, and closes both connections when it returns.
 func RelayTCP(ctx context.Context, client, target net.Conn, timeouts Timeouts) {
+	relayTCP(ctx, client, target, timeouts, nil)
+}
+
+func relayTCP(ctx context.Context, client, target net.Conn, timeouts Timeouts, initialClientData []byte) {
 	timeouts = timeouts.WithDefaults()
 
-	wrappedClient := wrapTCPConn(client, timeouts.TCPIdle, timeouts.Drain)
-	wrappedTarget := wrapTCPConn(target, timeouts.TCPIdle, timeouts.Drain)
+	wrappedClient := ensureTCPConn(client, timeouts.TCPIdle, timeouts.Drain)
+	wrappedTarget := ensureTCPConn(target, timeouts.TCPIdle, timeouts.Drain)
 	defer wrappedClient.Close()
 	defer wrappedTarget.Close()
 
@@ -42,10 +53,20 @@ func RelayTCP(ctx context.Context, client, target net.Conn, timeouts Timeouts) {
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		copyTCP(wrappedClient, wrappedTarget)
-		closeWriteOrClose(wrappedClient, client)
+		closeWriteOrClose(wrappedClient)
 	})
-	copyTCP(wrappedTarget, wrappedClient)
-	closeWriteOrClose(wrappedTarget, target)
+
+	writeOK := true
+	if len(initialClientData) > 0 {
+		rw := newRelayWriter(wrappedTarget)
+		err := rw.write(initialClientData)
+		rw.close()
+		writeOK = err == nil
+	}
+	if writeOK {
+		copyTCP(wrappedTarget, wrappedClient)
+	}
+	closeWriteOrClose(wrappedTarget)
 	wg.Wait()
 }
 
@@ -88,17 +109,33 @@ func copyPooled(dst io.Writer, src io.Reader) {
 }
 
 type relayWriter struct {
-	dst *Conn
-	ep  tcpip.Endpoint
-	r   bytes.Reader
+	dst        *Conn
+	ep         tcpip.Endpoint
+	wq         *waiter.Queue
+	r          bytes.Reader
+	registered bool
+	waitEntry  waiter.Entry
+	notifyCh   <-chan struct{}
+	timer      *time.Timer
 }
 
 func newRelayWriter(dst *Conn) relayWriter {
-	ep, _, ok := gvisorTCPConn(dst.Conn)
+	ep, wq, ok := gvisorTCPConn(dst.Conn)
 	if !ok {
 		return relayWriter{dst: dst}
 	}
-	return relayWriter{dst: dst, ep: ep}
+	return relayWriter{dst: dst, ep: ep, wq: wq}
+}
+
+func (rw *relayWriter) close() {
+	if rw.registered {
+		rw.wq.EventUnregister(&rw.waitEntry)
+		rw.registered = false
+	}
+	if rw.timer != nil {
+		rw.timer.Stop()
+		rw.timer = nil
+	}
 }
 
 func (rw *relayWriter) write(p []byte) error {
@@ -106,20 +143,72 @@ func (rw *relayWriter) write(p []byte) error {
 		_, err := rw.dst.Write(p)
 		return err
 	}
-	_, err := rw.dst.idle.beforeWrite(rw.dst.Conn)
-	if err != nil {
-		return err
+	if len(p) == 0 {
+		return nil
 	}
+	if rw.dst.idle.readStopped() {
+		return os.ErrDeadlineExceeded
+	}
+
 	rw.r.Reset(p)
 	n, terr := rw.ep.Write(&rw.r, tcpip.WriteOptions{})
 	if terr == nil && int(n) == len(p) {
-		return rw.dst.idle.afterWrite(rw.dst.Conn)
-	}
-	if n > 0 {
 		rw.dst.idle.recordActivity(rw.dst.idle.elapsedNs())
+		return nil
 	}
-	_, err = rw.dst.Write(p[n:])
-	return err
+
+	written := int(n)
+	startNs := rw.dst.idle.elapsedNs()
+	if written > 0 {
+		rw.dst.idle.recordActivity(startNs)
+	}
+	for {
+		if terr != nil {
+			if _, ok := terr.(*tcpip.ErrWouldBlock); !ok {
+				return fmt.Errorf("%w: %s", errGvisorTCPWrite, terr.String())
+			}
+			if !rw.registered {
+				const events = waiter.WritableEvents | waiter.EventErr | waiter.EventHUp
+				rw.waitEntry, rw.notifyCh = waiter.NewChannelEntry(events)
+				rw.wq.EventRegister(&rw.waitEntry)
+				rw.registered = true
+			} else {
+				remaining, hasDeadline := rw.dst.idle.nextWriteWait(startNs)
+				var timeoutCh <-chan time.Time
+				if hasDeadline {
+					if remaining <= 0 {
+						return os.ErrDeadlineExceeded
+					}
+					if rw.timer == nil {
+						rw.timer = time.NewTimer(remaining)
+					} else {
+						rw.timer.Reset(remaining)
+					}
+					timeoutCh = rw.timer.C
+				} else if rw.timer != nil {
+					rw.timer.Stop()
+				}
+
+				select {
+				case <-rw.notifyCh:
+				case <-timeoutCh:
+				}
+			}
+		} else if n == 0 {
+			return io.ErrShortWrite
+		}
+
+		if written >= len(p) {
+			return nil
+		}
+		rw.r.Reset(p[written:])
+		n, terr = rw.ep.Write(&rw.r, tcpip.WriteOptions{})
+		if n > 0 {
+			written += int(n)
+			startNs = rw.dst.idle.elapsedNs()
+			rw.dst.idle.recordActivity(startNs)
+		}
+	}
 }
 
 func copyFromGvisor(dst, src *Conn, ep tcpip.Endpoint, wq *waiter.Queue) {
@@ -133,6 +222,7 @@ func copyFromGvisor(dst, src *Conn, ep tcpip.Endpoint, wq *waiter.Queue) {
 	src.idle.ensureActivity()
 
 	rw := newRelayWriter(dst)
+	defer rw.close()
 	var (
 		bufPtr    *[]byte
 		w         tcpip.SliceWriter
@@ -203,12 +293,8 @@ func copyFromGvisor(dst, src *Conn, ep tcpip.Endpoint, wq *waiter.Queue) {
 	}
 }
 
-func closeWriteOrClose(wrapped *Conn, raw net.Conn) {
-	if _, ok := unwrapConn(raw).(interface{ CloseWrite() error }); ok {
-		_ = wrapped.CloseWrite()
-		return
-	}
-	if _, ok := raw.(interface{ CloseWrite() error }); ok {
+func closeWriteOrClose(wrapped *Conn) {
+	if _, ok := unwrapConn(wrapped.Conn).(interface{ CloseWrite() error }); ok {
 		_ = wrapped.CloseWrite()
 		return
 	}

@@ -328,11 +328,14 @@ traffic in either direction and bound half-close drains to 60 seconds. SOCKS5
 UDP ASSOCIATE relays (capped at 4,096 concurrent destination targets per
 association), Tailscale reverse port-forward rules (capped at 1,024 concurrent
 TCP connections or UDP sessions per rule), and UDP local-forward sessions time
-out after 60 seconds of inactivity. TCP relays enable `TCP_NODELAY`, gVisor
-QuickAck, and 30-second keepalives (keeping Tailscale direct UDP paths warm) and
-use readiness-gated pooled buffers so idle connections hold minimal memory.
-WireGuard tunnel DNS lookups use a per-profile bounded TTL cache (up to 1,024
-entries, clamped between 5 seconds and 5 minutes) with in-flight deduplication.
+out after 60 seconds of inactivity. SOCKS5 TCP CONNECT and local-forward relays
+enable `TCP_NODELAY`, gVisor QuickAck, and 30-second keepalives (keeping
+Tailscale direct UDP paths warm) and use readiness-gated pooled buffers so idle
+connections hold minimal memory. WireGuard profiles use a 128-packet batched
+userspace TUN with CUBIC/SACK/Nagle-off gVisor tuning, tuned UDP socket buffers,
+peer handshake pre-warming on connect, and a shared per-profile bounded TTL DNS
+cache (up to 1,024 entries, clamped between 5 seconds and 5 minutes) with
+in-flight deduplication across SOCKS5 and local forwards.
 
 ## Security Notes
 

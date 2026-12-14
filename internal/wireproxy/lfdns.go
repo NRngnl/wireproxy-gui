@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
-	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
 const (
@@ -36,7 +35,14 @@ type dnsAnswer struct {
 	done bool
 }
 
-func lookupTunnel(ctx context.Context, tnet *netstack.Net, servers []netip.Addr, host string, ipv6Usable bool) (netip.Addr, time.Duration, error) {
+func lookupTunnel(ctx context.Context, tnet tunnelNet, servers []netip.Addr, host string, ipv6Usable bool) (netip.Addr, time.Duration, error) {
+	return lookupTunnelStrategy(ctx, tnet, servers, host, true, ipv6Usable, false)
+}
+
+func lookupTunnelStrategy(ctx context.Context, tnet tunnelNet, servers []netip.Addr, host string, ipv4Usable, ipv6Usable, preferIPv6 bool) (netip.Addr, time.Duration, error) {
+	if tnet == nil || len(servers) == 0 {
+		return netip.Addr{}, 0, errTargetNameNotFound
+	}
 	if !strings.HasSuffix(host, ".") {
 		host += "."
 	}
@@ -44,9 +50,13 @@ func lookupTunnel(ctx context.Context, tnet *netstack.Net, servers []netip.Addr,
 	if err != nil {
 		return netip.Addr{}, 0, err
 	}
+	fallbackUsable := ipv6Usable
+	if preferIPv6 {
+		fallbackUsable = ipv4Usable
+	}
 	lastErr := errTargetNameNotFound
 	for _, server := range servers {
-		addr, ttl, err := queryTunnel(ctx, tnet, netip.AddrPortFrom(server, 53), name, ipv6Usable)
+		addr, ttl, err := queryTunnel(ctx, tnet, netip.AddrPortFrom(server, 53), name, fallbackUsable, preferIPv6)
 		if err == nil {
 			return addr, ttl, nil
 		}
@@ -58,20 +68,58 @@ func lookupTunnel(ctx context.Context, tnet *netstack.Net, servers []netip.Addr,
 	return netip.Addr{}, 0, lastErr
 }
 
-func queryTunnel(ctx context.Context, tnet *netstack.Net, server netip.AddrPort, name dnsmessage.Name, ipv6Usable bool) (netip.Addr, time.Duration, error) {
+func lookupSystemDNS(ctx context.Context, host string, preferIPv6 bool) (netip.Addr, time.Duration, error) {
+	addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return netip.Addr{}, 0, err
+	}
+	addr, ok := selectPreferredAddr(addrs, preferIPv6)
+	if !ok {
+		return netip.Addr{}, 0, errTargetNameNotFound
+	}
+	return addr, dnsDefaultTTL, nil
+}
+
+func selectPreferredAddr(addrs []netip.Addr, preferIPv6 bool) (netip.Addr, bool) {
+	var fallback netip.Addr
+	for _, addr := range addrs {
+		if !addr.IsValid() {
+			continue
+		}
+		addr = addr.Unmap()
+		if preferIPv6 {
+			if addr.Is6() {
+				return addr, true
+			}
+		} else if addr.Is4() {
+			return addr, true
+		}
+		if !fallback.IsValid() {
+			fallback = addr
+		}
+	}
+	return fallback, fallback.IsValid()
+}
+
+func queryTunnel(ctx context.Context, tnet tunnelNet, server netip.AddrPort, name dnsmessage.Name, fallbackUsable, preferIPv6 bool) (netip.Addr, time.Duration, error) {
 	conn, err := tnet.DialUDPAddrPort(netip.AddrPort{}, server)
 	if err != nil {
 		return netip.Addr{}, 0, err
 	}
 	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
+	if ctx.Done() != nil {
+		stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+		defer stop()
+	}
 
 	buf := dnsBufferPool.Get().(*[dnsMessageSize]byte)
 	defer dnsBufferPool.Put(buf)
 
 	ids := newQueryIDs()
 	qtypes := [2]dnsmessage.Type{dnsmessage.TypeA, dnsmessage.TypeAAAA}
+	if preferIPv6 {
+		qtypes = [2]dnsmessage.Type{dnsmessage.TypeAAAA, dnsmessage.TypeA}
+	}
 	var answers [2]dnsAnswer
 	var grace time.Time
 	for range dnsSendsPerServer {
@@ -113,7 +161,7 @@ func queryTunnel(ctx context.Context, tnet *netstack.Net, server netip.AddrPort,
 				return answers[1].addr, answers[1].ttl, nil
 			case answers[0].done && answers[1].done:
 				return netip.Addr{}, 0, errTargetNameNotFound
-			case answers[1].addr.IsValid() && ipv6Usable && grace.IsZero():
+			case answers[1].addr.IsValid() && fallbackUsable && grace.IsZero():
 				grace = time.Now().Add(dnsIPv6Grace)
 			}
 		}
